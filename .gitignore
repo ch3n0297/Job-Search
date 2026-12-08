@@ -1,0 +1,11 @@
+.env*
+.jocow/runs/
+.jocow/state/
+resume/
+applications/
+*.pdf
+.venv/
+__pycache__/
+.pytest_cache/
+.metrics/
+target/

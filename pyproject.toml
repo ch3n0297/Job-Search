@@ -1,0 +1,49 @@
+[project]
+name = "jobapply"
+version = "0.1.0"
+description = "本機求職工具：履歷客製化、職缺整理與投遞輔助"
+readme = "README.md"
+requires-python = ">=3.13"
+dependencies = [
+    "fastapi",
+    "uvicorn",
+    "jinja2",
+    "python-multipart",
+    "pydantic>=2",
+    "httpx",
+    "pypdf",
+    "markdown-it-py",
+    "playwright==1.65.3",
+    "anthropic",
+]
+
+[project.scripts]
+jobapply = "jobapply.cli:main"
+
+[dependency-groups]
+dev = [
+    "pytest",
+    "pytest-cov",
+    "ruff",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/jobapply"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "--cov=jobapply --cov-branch --cov-report=term-missing --cov-fail-under=90"
+
+[tool.coverage.run]
+concurrency = ["greenlet", "thread"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py313"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "SIM"]

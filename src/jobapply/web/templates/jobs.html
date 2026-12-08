@@ -1,0 +1,84 @@
+{% extends "base.html" %}
+{% block content %}
+<h1>步驟二：職缺</h1>
+{% if not has_resume %}
+<div class="banner warn">還沒有公版履歷。<a href="/resume">先到步驟一儲存履歷</a>，才能針對職缺修改。</div>
+{% endif %}
+
+{% if fetch_result %}
+<div class="banner ok">
+  這次從看板讀到 {{ fetch_result.fetched }} 則，符合條件並存下 {{ fetch_result.saved }} 則。
+</div>
+{% if fetch_result.failures %}
+<div class="banner warn">
+  <p>這幾個看板失敗了（其他看板不受影響）：</p>
+  <ul>
+    {% for board, reason in fetch_result.failures %}<li>{{ board }}：{{ reason }}</li>{% endfor %}
+  </ul>
+</div>
+{% endif %}
+{% endif %}
+
+<div class="columns">
+  <section class="card">
+    <h2>從看板找</h2>
+    <form method="post" action="/jobs/fetch" data-busy-text="處理中，大約需要十到三十秒…">
+      <label>看板清單（每行一個，格式「來源:代號」）
+        <textarea name="boards" rows="8" spellcheck="false">{{ form.boards }}</textarea>
+      </label>
+      <label class="inline"><input type="checkbox" name="california" {{ 'checked' if form.california }}> 只看加州</label>
+      <label class="inline"><input type="checkbox" name="remote" {{ 'checked' if form.remote }}> 包含美國遠端</label>
+      <label class="inline"><input type="checkbox" name="sponsorship" {{ 'checked' if form.sponsorship }}> 我需要簽證贊助</label>
+      <label>職稱關鍵字
+        <input type="text" name="keyword" value="{{ form.keyword }}" placeholder="例如 engineer">
+      </label>
+      <button class="button primary" type="submit">找職缺</button>
+    </form>
+  </section>
+  <section class="card">
+    <h2>直接貼上職缺</h2>
+    <form method="post" action="/jobs/manual">
+      <label>公司 <input type="text" name="company" value="{{ form.company }}"></label>
+      <label>職稱 <input type="text" name="title" value="{{ form.title }}"></label>
+      <label>職缺網址 <input type="text" name="url" value="{{ form.url }}"></label>
+      <label>職缺內文
+        <textarea name="text" rows="8">{{ form.text }}</textarea>
+      </label>
+      <button class="button secondary" type="submit">存下這則職缺</button>
+    </form>
+  </section>
+</div>
+
+<h2>已存的職缺（{{ jobs|length }}）</h2>
+{% if jobs %}
+<table>
+  <thead>
+    <tr><th>公司</th><th>職稱</th><th>地點</th><th>薪資</th><th>簽證贊助</th><th>連結</th><th></th></tr>
+  </thead>
+  <tbody>
+  {% for job in jobs %}
+  <tr>
+    <td>{{ job.company }}</td>
+    <td>{{ job.title }}</td>
+    <td>{{ job.location or "—" }}</td>
+    <td>{{ job.salary_text or "—" }}</td>
+    <td>{{ {"yes": "有提供", "no": "不提供", "unknown": "不明"}[job.sponsorship] }}</td>
+    <td>
+      {% if job.url.startswith(("http://", "https://")) %}
+      <a href="{{ job.url }}" target="_blank" rel="noopener noreferrer">原文</a>
+      {% else %}—{% endif %}
+    </td>
+    <td>
+      <form method="post" action="/applications" data-busy-text="處理中，大約需要十到三十秒…">
+        <input type="hidden" name="job_id" value="{{ job.id }}">
+        <button class="button primary small" type="submit">針對這則改履歷</button>
+      </form>
+    </td>
+  </tr>
+  {% endfor %}
+  </tbody>
+</table>
+{% else %}
+<p class="muted">還沒有職缺。從上面找，或直接貼一則。</p>
+{% endif %}
+{% endblock %}

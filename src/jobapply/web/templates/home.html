@@ -1,0 +1,25 @@
+{% extends "base.html" %}
+{% block content %}
+<h1>從公版履歷到填好申請表，五個步驟</h1>
+<ul class="status-list">
+  <li>公版履歷：{% if has_resume %}已儲存{% else %}還沒有{% endif %}</li>
+  <li>已存職缺：{{ job_count }} 則</li>
+  <li>申請：{{ applications|length }} 份</li>
+</ul>
+<p><a class="button primary" href="{{ next_step.href }}">{{ next_step.label }}</a></p>
+{% if applications %}
+<h2>你的申請</h2>
+<table>
+  <thead><tr><th>職缺</th><th>進度</th><th></th></tr></thead>
+  <tbody>
+  {% for row in applications %}
+  <tr>
+    <td>{{ row.title }}</td>
+    <td>{{ row.progress }}</td>
+    <td><a class="button secondary" href="/applications/{{ row.id }}">開啟</a></td>
+  </tr>
+  {% endfor %}
+  </tbody>
+</table>
+{% endif %}
+{% endblock %}

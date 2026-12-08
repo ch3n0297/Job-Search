@@ -1,0 +1,42 @@
+[
+  {
+    "id": "aaa-111",
+    "text": "Platform Engineer",
+    "country": "US",
+    "workplaceType": "hybrid",
+    "hostedUrl": "https://jobs.lever.co/widget/aaa-111",
+    "applyUrl": "https://jobs.lever.co/widget/aaa-111/apply",
+    "categories": {"commitment": "Full-time", "location": "Palo Alto, CA", "team": "Platform", "allLocations": ["Palo Alto, CA"]},
+    "descriptionPlain": "Build the platform.\nSalary $207K – $285K.",
+    "additionalPlain": "We cannot sponsor work visas.",
+    "lists": [
+      {"text": "Responsibilities", "content": "\n<li>Ship code</li>\n<li>Review code</li>"}
+    ]
+  },
+  {
+    "id": "bbb-222",
+    "text": "Account Executive",
+    "country": "SG",
+    "workplaceType": "onsite",
+    "hostedUrl": "https://jobs.lever.co/widget/bbb-222",
+    "applyUrl": "https://jobs.lever.co/widget/bbb-222/apply",
+    "categories": {"location": "Singapore, Singapore"},
+    "descriptionPlain": "Sell things."
+  },
+  {
+    "id": "ccc-333",
+    "text": "Designer",
+    "country": "US",
+    "workplaceType": "remote",
+    "hostedUrl": "https://jobs.lever.co/widget/ccc-333",
+    "applyUrl": "https://jobs.lever.co/widget/ccc-333/apply",
+    "categories": {"location": "Remote"},
+    "descriptionPlain": "Design things."
+  },
+  {
+    "id": "ddd-444",
+    "country": "US",
+    "categories": {"location": "Oakland, CA"},
+    "descriptionPlain": "A posting with no title."
+  }
+]

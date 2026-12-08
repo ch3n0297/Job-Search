@@ -2,6 +2,7 @@
 .jocow/runs/
 .jocow/state/
 resume/
+data/
 applications/
 *.pdf
 .venv/
@@ -9,3 +10,5 @@ __pycache__/
 .pytest_cache/
 .metrics/
 target/
+.coverage
+.ruff_cache/

@@ -1,0 +1,82 @@
+import pytest
+from pydantic import ValidationError
+
+from jobapply.models import Application, Edit, Job
+
+
+def make_job(**overrides: object) -> Job:
+    fields: dict[str, object] = {
+        "id": "j1",
+        "source": "manual",
+        "company": "Acme",
+        "title": "Engineer",
+    }
+    fields.update(overrides)
+    return Job.model_validate(fields)
+
+
+def make_edit(**overrides: object) -> Edit:
+    fields: dict[str, object] = {
+        "id": "e1",
+        "op": "rewrite",
+        "target_id": "b1",
+        "before": "old",
+        "after": "new",
+    }
+    fields.update(overrides)
+    return Edit.model_validate(fields)
+
+
+def test_job_defaults() -> None:
+    job = make_job()
+    assert job.sponsorship == "unknown"
+    assert job.remote is False
+    assert job.salary_min is None
+
+
+def test_job_rejects_min_above_max() -> None:
+    with pytest.raises(ValidationError):
+        make_job(salary_min=200, salary_max=100)
+
+
+def test_job_accepts_equal_and_partial_salary() -> None:
+    assert make_job(salary_min=100, salary_max=100).salary_max == 100
+    assert make_job(salary_min=500).salary_min == 500
+    assert make_job(salary_max=100).salary_max == 100
+
+
+def test_job_rejects_unknown_source() -> None:
+    with pytest.raises(ValidationError):
+        make_job(source="linkedin")
+
+
+def test_rewrite_requires_after() -> None:
+    with pytest.raises(ValidationError):
+        make_edit(op="rewrite", after="")
+
+
+def test_hide_requires_empty_after() -> None:
+    with pytest.raises(ValidationError):
+        make_edit(op="hide", after="something")
+    assert make_edit(op="hide", after="").after == ""
+
+
+def test_violations_block_accepted() -> None:
+    with pytest.raises(ValidationError):
+        make_edit(violations=["invented number"], status="accepted")
+
+
+def test_violations_allow_pending_and_rejected() -> None:
+    assert make_edit(violations=["x"], status="pending").status == "pending"
+    assert make_edit(violations=["x"], status="rejected").status == "rejected"
+
+
+def test_accepted_without_violations_is_fine() -> None:
+    assert make_edit(status="accepted").status == "accepted"
+
+
+def test_application_defaults() -> None:
+    app = Application(id="a1", job_id="j1", created_at="2026-12-09T00:00:00")
+    assert app.status == "draft"
+    assert app.edits == []
+    assert app.pdf_path is None

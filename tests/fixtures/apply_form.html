@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<html>
+<head><meta charset="utf-8"><title>Apply</title></head>
+<body>
+<form method="post" action="/submit" enctype="multipart/form-data">
+  <label for="fn">First Name</label>
+  <input id="fn" type="text" name="first_name">
+  <label for="ln">Last Name</label>
+  <input id="ln" type="text" name="last_name">
+  <label>Full Name <input type="text" name="legal"></label>
+  <label for="em">Email</label>
+  <input id="em" type="email" name="email">
+  <input type="tel" name="phone" aria-label="Phone">
+  <label for="li">LinkedIn Profile</label>
+  <input id="li" type="url" name="linkedin">
+  <label for="cv">Resume/CV</label>
+  <input id="cv" type="file" name="resume">
+  <input type="text" name="referral" placeholder="How did you hear about us?">
+  <input type="hidden" name="token" value="secret-token">
+  <input type="hidden" name="email" value="keep-me">
+  <label><input type="checkbox" name="phone"> Phone updates</label>
+  <label><input type="checkbox" name="agree"> I agree to the terms</label>
+  <input type="text" name="website" style="position:absolute; left:-9999px">
+  <input type="text" name="email" style="display:none">
+  <button type="submit">Submit Application</button>
+</form>
+</body>
+</html>

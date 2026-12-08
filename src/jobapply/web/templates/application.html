@@ -1,0 +1,142 @@
+{% extends "base.html" %}
+{% block content %}
+{% set labels = {"pending": "待確認", "accepted": "已接受", "rejected": "已拒絕"} %}
+<section class="card">
+  <h1>{% if job %}{{ job.company }}：{{ job.title }}{% else %}（這則職缺已經不在了）{% endif %}</h1>
+  {% if job %}
+  <p class="muted">
+    {{ job.location or "地點未標示" }}
+    ・薪資：{{ job.salary_text or "未標示" }}
+    ・簽證贊助：{{ {"yes": "有提供", "no": "不提供", "unknown": "不明"}[job.sponsorship] }}
+    {% if job.url.startswith(("http://", "https://")) %}
+    ・<a href="{{ job.url }}" target="_blank" rel="noopener noreferrer">職缺原文</a>
+    {% endif %}
+  </p>
+  {% endif %}
+</section>
+
+<section id="edits">
+  <h2>步驟三：確認修改</h2>
+  {% if cards %}
+  <p class="summary">
+    共 {{ summary.total }} 條修改：已接受 {{ summary.accepted }}、已拒絕 {{ summary.rejected }}、待確認 {{ summary.pending }}、不能接受 {{ summary.blocked }}
+  </p>
+  <form method="post" action="/applications/{{ application.id }}/accept-clean">
+    <button class="button secondary" type="submit">接受所有沒問題的</button>
+  </form>
+  {% for card in cards %}
+  {% set edit = card.edit %}
+  <article class="edit {{ edit.status }}" id="edit-{{ edit.id }}">
+    <p class="status-line"><span class="tag {{ edit.status }}">{{ labels[edit.status] }}</span></p>
+    <p class="label">原文</p>
+    <p class="before">{{ edit.before }}</p>
+    <p class="label">改成</p>
+    {% if edit.op == "hide" %}
+    <p class="after">這一條會從這份履歷拿掉</p>
+    {% else %}
+    <p class="after">{{ edit.after }}</p>
+    <p class="muted">這條改寫新增的詞：{% if card.new_words %}{{ card.new_words|join("、") }}{% else %}沒有新增的詞{% endif %}</p>
+    {% endif %}
+    <p class="muted">模型的說明：{{ edit.reason }}</p>
+    {% if edit.violations %}
+    <div class="banner error">
+      <ul>{% for message in edit.violations %}<li>{{ message }}</li>{% endfor %}</ul>
+    </div>
+    {% endif %}
+    {% if edit.warnings %}
+    <div class="banner warn">
+      <ul>{% for message in edit.warnings %}<li>{{ message }}</li>{% endfor %}</ul>
+    </div>
+    {% endif %}
+    <div class="actions">
+      {% if edit.status == "pending" %}
+      <form method="post" action="/applications/{{ application.id }}/edits/{{ edit.id }}">
+        <input type="hidden" name="status" value="accepted">
+        <button class="button primary small" type="submit" {{ 'disabled' if edit.violations }}>接受</button>
+      </form>
+      {% if edit.violations %}<span class="muted">這條修改加進了你履歷裡沒有的內容，不能接受</span>{% endif %}
+      <form method="post" action="/applications/{{ application.id }}/edits/{{ edit.id }}">
+        <input type="hidden" name="status" value="rejected">
+        <button class="button secondary small" type="submit">拒絕</button>
+      </form>
+      {% else %}
+      <form method="post" action="/applications/{{ application.id }}/edits/{{ edit.id }}">
+        <input type="hidden" name="status" value="pending">
+        <button class="button secondary small" type="submit">改回待確認</button>
+      </form>
+      {% endif %}
+    </div>
+  </article>
+  {% endfor %}
+  {% else %}
+  <p>模型認為這份履歷不用為這則職缺修改</p>
+  {% endif %}
+</section>
+
+<section id="pdf">
+  <h2>步驟四：產生 PDF</h2>
+  <p class="muted">只有你接受的修改會套用到履歷上。</p>
+  <form method="post" action="/applications/{{ application.id }}/render">
+    <button class="button {{ 'secondary' if has_pdf else 'primary' }}" type="submit">
+      {{ "重新產生 PDF" if has_pdf else "產生 PDF" }}
+    </button>
+  </form>
+  {% if has_pdf %}
+  <iframe class="preview" title="履歷預覽" src="/applications/{{ application.id }}/resume.pdf"></iframe>
+  {% endif %}
+</section>
+
+<section id="fill">
+  <h2>步驟五：填申請表</h2>
+  <p>工具會開一個瀏覽器視窗、幫你填好欄位並附上履歷，然後停下來。視窗上方會有一條提示列：保護開著的時候，這個頁面送不出任何東西。檢查完內容後，按提示列上的「解除保護」，再自己按網站的送出鍵。工具不會替你送出申請。做完把那個視窗關掉，這一頁就會顯示結果。</p>
+  <form method="post" action="/profile" class="card">
+    <h3>你的基本資料</h3>
+    <input type="hidden" name="next" value="/applications/{{ application.id }}#fill">
+    <div class="grid">
+      <label>名 <input type="text" name="first_name" value="{{ profile.first_name }}"></label>
+      <label>姓 <input type="text" name="last_name" value="{{ profile.last_name }}"></label>
+      <label>Email <input type="text" name="email" value="{{ profile.email }}"></label>
+      <label>電話 <input type="text" name="phone" value="{{ profile.phone }}"></label>
+      <label>LinkedIn <input type="text" name="linkedin" value="{{ profile.linkedin }}"></label>
+      <label>GitHub <input type="text" name="github" value="{{ profile.github }}"></label>
+      <label>個人網站 <input type="text" name="website" value="{{ profile.website }}"></label>
+      <label>所在地 <input type="text" name="location" value="{{ profile.location }}"></label>
+    </div>
+    <button class="button secondary" type="submit">儲存基本資料</button>
+  </form>
+  <form method="post" action="/applications/{{ application.id }}/fill" data-busy-text="處理中，大約需要十到三十秒…">
+    <label>申請頁網址 <input type="text" name="url" value="{{ default_url }}"></label>
+    <button class="button primary" type="submit" {{ 'disabled' if not has_pdf }}>開啟瀏覽器並填表</button>
+    {% if not has_pdf %}<span class="muted">先完成步驟四產生 PDF</span>{% endif %}
+  </form>
+
+  {% if report %}
+  <div class="card">
+    <h3>填寫結果</h3>
+    {% if report.released %}
+    <p>你已經解除保護</p>
+    {% else %}
+    <p>你沒有解除保護，這次沒有送出任何東西</p>
+    {% endif %}
+    {% if report.blocked_requests %}
+    <div class="banner warn">
+      <p>填寫期間網站想送出下面這些請求，工具擋下來了。履歷檔如果沒有附上，請在視窗裡自己重新選一次</p>
+      <ul>{% for req in report.blocked_requests %}<li>{{ req }}</li>{% endfor %}</ul>
+    </div>
+    {% endif %}
+    <p>填了 {{ report.filled|length }} 個欄位：</p>
+    <ul>
+      {% for action in report.filled %}
+      <li>{{ action.label }}{% if action.kind == "file" %}（履歷檔）{% endif %}</li>
+      {% endfor %}
+    </ul>
+    {% if report.skipped %}
+    <p>跳過的欄位：</p>
+    <ul>{% for item in report.skipped %}<li>{{ item }}</li>{% endfor %}</ul>
+    {% endif %}
+  </div>
+  {% elif application.status == "filled" %}
+  <p class="muted">這份申請已經填過；填寫結果在伺服器重新啟動後不會保留。</p>
+  {% endif %}
+</section>
+{% endblock %}

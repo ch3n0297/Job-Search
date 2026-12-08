@@ -1,0 +1,36 @@
+{
+  "jobs": [
+    {
+      "absolute_url": "https://job-boards.greenhouse.io/acme/jobs/101",
+      "location": {"name": "San Francisco, CA | Seattle, WA"},
+      "id": 101,
+      "title": "Backend Engineer",
+      "company_name": "Acme Robotics",
+      "content": "&lt;div class=&quot;content-intro&quot;&gt;&lt;h2&gt;&lt;strong&gt;About Acme&lt;/strong&gt;&lt;/h2&gt;\n&lt;p&gt;We build robots.&lt;/p&gt;&lt;p&gt;Pay range: $150,000 - $200,000 USD. We are unable to sponsor visas.&lt;/p&gt;&lt;ul&gt;&lt;li&gt;Python&lt;/li&gt;&lt;li&gt;Go&lt;/li&gt;&lt;/ul&gt;&lt;/div&gt;",
+      "offices": [{"id": 1, "name": "San Francisco, CA", "location": "US"}]
+    },
+    {
+      "absolute_url": "https://job-boards.greenhouse.io/acme/jobs/102",
+      "location": {"name": "London, United Kingdom"},
+      "id": 102,
+      "title": "Support Engineer",
+      "company_name": "Acme Robotics",
+      "content": "&lt;p&gt;Help customers.&lt;/p&gt;"
+    },
+    {
+      "absolute_url": "https://job-boards.greenhouse.io/acme/jobs/103",
+      "location": {"name": "Remote - US"},
+      "id": 103,
+      "title": "Data Engineer",
+      "company_name": "Acme Robotics",
+      "content": "&lt;p&gt;Visa sponsorship available. $120k-$160k.&lt;/p&gt;"
+    },
+    {
+      "absolute_url": "https://job-boards.greenhouse.io/acme/jobs/104",
+      "location": {"name": "San Jose, CA"},
+      "id": 104,
+      "company_name": "Acme Robotics",
+      "content": "&lt;p&gt;A job with no title.&lt;/p&gt;"
+    }
+  ]
+}

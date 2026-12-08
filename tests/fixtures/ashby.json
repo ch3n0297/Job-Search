@@ -1,0 +1,57 @@
+{
+  "jobs": [
+    {
+      "id": "id-1",
+      "title": "Technical Program Manager",
+      "location": "San Francisco",
+      "isRemote": false,
+      "workplaceType": "Hybrid",
+      "address": {"postalAddress": {"addressRegion": "California", "addressCountry": "United States", "addressLocality": "San Francisco"}},
+      "jobUrl": "https://jobs.ashbyhq.com/gizmo/id-1",
+      "applyUrl": "https://jobs.ashbyhq.com/gizmo/id-1/application",
+      "descriptionPlain": "ABOUT THE TEAM\n\nRuns compute. Range in text: $1 - $2.",
+      "compensation": {
+        "compensationTierSummary": "$207K – $285K • Offers Equity",
+        "compensationTiers": [
+          {"components": [
+            {"compensationType": "Salary", "interval": "1 YEAR", "currencyCode": "USD", "minValue": 207000, "maxValue": 285000},
+            {"compensationType": "EquityCashValue", "interval": "1 YEAR", "currencyCode": "USD", "minValue": null, "maxValue": null}
+          ]}
+        ]
+      }
+    },
+    {
+      "id": "id-2",
+      "title": "Sales Lead",
+      "location": "Berlin",
+      "isRemote": false,
+      "address": {"postalAddress": {"addressCountry": "Germany"}},
+      "jobUrl": "https://jobs.ashbyhq.com/gizmo/id-2",
+      "applyUrl": "https://jobs.ashbyhq.com/gizmo/id-2/application",
+      "descriptionPlain": "Sell. We will sponsor visas.",
+      "compensation": null
+    },
+    {
+      "id": "id-3",
+      "title": "Support Engineer",
+      "location": "Remote",
+      "isRemote": true,
+      "jobUrl": "https://jobs.ashbyhq.com/gizmo/id-3",
+      "applyUrl": "https://jobs.ashbyhq.com/gizmo/id-3/application",
+      "descriptionPlain": "Pay is $150,000 to $200,000 USD per year."
+    },
+    {
+      "id": "id-4",
+      "title": "Intern",
+      "location": "Austin",
+      "jobUrl": "https://jobs.ashbyhq.com/gizmo/id-4",
+      "descriptionPlain": "Learn.",
+      "compensation": {"compensationTierSummary": "Equity only", "compensationTiers": [{"components": [{"compensationType": "Bonus", "minValue": 1, "maxValue": 2}]}]}
+    },
+    {
+      "id": "id-5",
+      "location": "San Diego",
+      "descriptionPlain": "No title here."
+    }
+  ]
+}

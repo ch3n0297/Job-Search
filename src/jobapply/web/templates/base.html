@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% block title %}履歷小幫手{% endblock %}</title>
+  <link rel="stylesheet" href="/static/app.css">
+  <script src="/static/app.js" defer></script>
+</head>
+<body>
+<header class="top">
+  <a class="brand" href="/">履歷小幫手</a>
+  <ol class="steps" aria-label="步驟">
+    {% for step in steps %}
+    <li class="{{ 'current' if step.current }} {{ 'done' if step.done }}">
+      {% if step.href %}<a href="{{ step.href }}">{% else %}<span>{% endif %}
+        <b>{{ '✓' if step.done else step.number }}</b> {{ step.label }}
+      {% if step.href %}</a>{% else %}</span>{% endif %}
+    </li>
+    {% endfor %}
+  </ol>
+</header>
+<main>
+  {% if error %}<div class="banner error" role="alert">{{ error }}</div>{% endif %}
+  {% if notice %}<div class="banner ok" role="status">{{ notice }}</div>{% endif %}
+  {% block content %}{% endblock %}
+</main>
+</body>
+</html>

@@ -1,0 +1,38 @@
+{% extends "base.html" %}
+{% block content %}
+<h1>步驟一：公版履歷</h1>
+<section class="card">
+  <h2>從 PDF 匯入</h2>
+  <p class="muted">選一個你現有的履歷 PDF，模型會幫你整理成下面的 Markdown。整理後請自己校對一遍。</p>
+  <form method="post" action="/resume/import" enctype="multipart/form-data"
+        data-busy-text="處理中，大約需要十到三十秒…">
+    <input type="file" name="file" accept="application/pdf,.pdf" required>
+    <button class="button secondary" type="submit">匯入 PDF</button>
+  </form>
+</section>
+
+{% if imported %}
+<div class="banner warn">
+  <p>這份 Markdown 還沒有儲存。請對照原文校對後，再按下面的「儲存公版履歷」。</p>
+  {% if imported.added %}
+  <p>整理後多出來的詞（原文沒有）：{{ imported.added|join("、") }}</p>
+  {% endif %}
+  {% if imported.missing %}
+  <p>整理後不見的詞（原文有）：{{ imported.missing|join("、") }}</p>
+  {% endif %}
+  {% if not imported.added and not imported.missing %}<p>和原文比對沒有發現差異。</p>{% endif %}
+</div>
+{% endif %}
+
+<section class="card">
+  <h2>履歷內容（Markdown）</h2>
+  <form method="post" action="/resume">
+    <textarea name="markdown" rows="24" spellcheck="false"
+              placeholder="# 你的姓名&#10;&#10;## 經歷">{{ markdown }}</textarea>
+    <p><button class="button primary" type="submit">儲存公版履歷</button></p>
+  </form>
+</section>
+{% if has_resume %}
+<p><a class="button secondary" href="/jobs">下一步：找職缺</a></p>
+{% endif %}
+{% endblock %}

@@ -103,17 +103,17 @@ class ApplyFormServer:
         self._httpd.server_close()
 
 
-class SlowLLM:
-    """每次呼叫先等一下，再交給示範用的假後端。"""
+class GatedLLM:
+    """每次呼叫先等閘門打開，再交給示範用的假後端。"""
 
-    name = "slow"
+    name = "gated"
 
-    def __init__(self, seconds: float) -> None:
-        self.seconds = seconds
+    def __init__(self, gate: threading.Event) -> None:
+        self.gate = gate
         self.inner: FakeLLM = demo_llm()
 
     def complete(self, system, user, schema):
-        time.sleep(self.seconds)
+        assert self.gate.wait(30), "測試沒有打開閘門"
         return self.inner.complete(system, user, schema)
 
 
@@ -410,11 +410,15 @@ def test_errors_show_pages_not_server_errors(start_app: Callable[..., str], page
 
 
 def test_slow_forms_show_busy_state(start_app: Callable[..., str], page: Page) -> None:
+    # 伺服器等測試打開閘門才回應：不靠固定秒數，慢的機器上也一定看得到處理中的狀態
+    gate = threading.Event()
+    gate.set()
+
     def slow_fetcher(source: str, board: str) -> list[Job]:
-        time.sleep(1.0)
+        assert gate.wait(30), "測試沒有打開閘門"
         return fake_fetcher(source, board)
 
-    base = start_app(fetcher=slow_fetcher, llm=SlowLLM(1.0))
+    base = start_app(fetcher=slow_fetcher, llm=GatedLLM(gate))
 
     def wait_busy() -> None:
         # 等待期間頁面還是舊的；locator 會等導覽結束，所以直接在頁面裡檢查按鈕
@@ -430,12 +434,16 @@ def test_slow_forms_show_busy_state(start_app: Callable[..., str], page: Page) -
 
     page.goto(f"{base}/jobs")
     page.get_by_label("看板清單").fill("greenhouse:acme")
+    gate.clear()
     page.get_by_role("button", name="找職缺").click(no_wait_after=True)
     wait_busy()
+    gate.set()
     expect(page.get_by_text("這次從看板讀到 2 則")).to_be_visible()
 
     save_resume(page, base)
     page.goto(f"{base}/jobs")
+    gate.clear()
     page.get_by_role("button", name="針對這則改履歷").first.click(no_wait_after=True)
     wait_busy()
+    gate.set()
     expect(page.get_by_text("共 3 條修改")).to_be_visible()

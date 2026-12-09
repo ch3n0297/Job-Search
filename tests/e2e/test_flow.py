@@ -420,30 +420,49 @@ def test_slow_forms_show_busy_state(start_app: Callable[..., str], page: Page) -
 
     base = start_app(fetcher=slow_fetcher, llm=GatedLLM(gate))
 
-    def wait_busy() -> None:
-        # 等待期間頁面還是舊的；locator 會等導覽結束，所以直接在頁面裡檢查按鈕
-        page.wait_for_function(
+    seen: list[str] = []
+
+    def busy_seen(text: str) -> None:
+        seen.append(text)
+        gate.set()
+
+    page.expose_function("busySeen", busy_seen)
+
+    def watch_busy() -> None:
+        # 等待換頁期間，Linux 上的 Playwright 查不了舊頁面，
+        # 所以由頁面在按鈕變成處理中時主動通知；收到通知才放行伺服器
+        seen.clear()
+        gate.clear()
+        page.evaluate(
             """() => {
                 const buttons = document.querySelectorAll(
                     "form[data-busy-text] button[type=submit]"
                 );
-                return [...buttons].some((b) => b.disabled && b.textContent.includes("處理中"));
-            }""",
-            polling=20,
+                const report = () => {
+                    for (const b of buttons) {
+                        if (b.disabled && b.textContent.includes("處理中")) {
+                            window.busySeen(b.textContent);
+                        }
+                    }
+                };
+                for (const b of buttons) {
+                    new MutationObserver(report).observe(b, {
+                        attributes: true, childList: true, characterData: true, subtree: true,
+                    });
+                }
+            }"""
         )
 
     page.goto(f"{base}/jobs")
     page.get_by_label("看板清單").fill("greenhouse:acme")
-    gate.clear()
+    watch_busy()
     page.get_by_role("button", name="找職缺").click(no_wait_after=True)
-    wait_busy()
-    gate.set()
     expect(page.get_by_text("這次從看板讀到 2 則")).to_be_visible()
+    assert seen and "處理中" in seen[0]
 
     save_resume(page, base)
     page.goto(f"{base}/jobs")
-    gate.clear()
+    watch_busy()
     page.get_by_role("button", name="針對這則改履歷").first.click(no_wait_after=True)
-    wait_busy()
-    gate.set()
     expect(page.get_by_text("共 3 條修改")).to_be_visible()
+    assert seen and "處理中" in seen[0]

@@ -80,3 +80,31 @@ def test_application_defaults() -> None:
     assert app.status == "draft"
     assert app.edits == []
     assert app.pdf_path is None
+    assert app.pdf_pages is None
+    assert app.fill_report is None
+    assert app.submitted_at is None
+
+
+def test_application_reads_old_json_without_new_fields() -> None:
+    old = (
+        '{"id": "a1", "job_id": "j1", "status": "filled", "edits": [],'
+        ' "pdf_path": "x.pdf", "created_at": "2026-12-01T00:00:00"}'
+    )
+    app = Application.model_validate_json(old)
+    assert app.status == "filled"
+    assert (app.pdf_pages, app.fill_report, app.submitted_at) == (None, None, None)
+
+
+def test_application_accepts_submitted_status_and_new_fields() -> None:
+    app = Application(
+        id="a1",
+        job_id="j1",
+        status="submitted",
+        pdf_pages=2,
+        fill_report={"released": True},
+        submitted_at="2026-12-09T10:00:00",
+        created_at="2026-12-09T00:00:00",
+    )
+    again = Application.model_validate_json(app.model_dump_json())
+    assert again == app
+    assert again.fill_report == {"released": True}

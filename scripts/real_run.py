@@ -307,8 +307,9 @@ class Session:
     def step_edits(self) -> list[str]:
         page = self.page
         self.job_row.get_by_role("button", name="針對這則改履歷").click()
-        self.wait_outcome("#edits")
-        self.app_id = page.url.rsplit("/", 1)[1].split("#")[0]
+        # 沒有任何修改時，申請頁直接停在步驟四，所以兩個區塊任一個出現都算建好了
+        self.wait_outcome("#edits, #pdf")
+        self.app_id = page.url.rsplit("/", 1)[1].split("#")[0].split("?")[0]
         heading = page.locator("h1").first.inner_text().strip()
         lines = [
             f"- 操作：在選中的職缺旁按「針對這則改履歷」，建立申請 `{self.app_id}`（{heading}）。"
@@ -337,6 +338,9 @@ class Session:
                 f"  - 警告：{'；'.join(warnings) or '無'}",
             ]
         page.screenshot(path=self.out / "03-確認修改.png", full_page=True)
+        if page.locator("#edits").count():
+            page.get_by_role("link", name="下一步").click()
+            self.wait_outcome("#pdf")
         return lines
 
     def step_pdf(self) -> list[str]:
@@ -356,6 +360,8 @@ class Session:
             f"- 前 300 字：{quote(text, 300)}",
         ]
         page.screenshot(path=self.out / "04-產生PDF.png", full_page=True)
+        page.get_by_role("link", name="下一步").click()
+        self.wait_outcome("#fill")
         return lines
 
     def step_fill(self) -> list[str]:
@@ -370,8 +376,9 @@ class Session:
         page.get_by_label("GitHub").fill(profile.github)
         page.get_by_label("個人網站").fill(profile.website)
         page.get_by_label("所在地").fill(profile.location)
-        page.get_by_role("button", name="儲存基本資料").click()
-        page.wait_for_url(re.compile("#fill$"))
+        # 儲存後導回的網址和現在一樣（?step=5），不能靠網址變化判斷，要等那次換頁
+        with page.expect_navigation(timeout=WAIT_MS):
+            page.get_by_role("button", name="儲存基本資料").click()
         page.get_by_label("申請頁網址").fill(self.form.url)
         page.get_by_role("button", name="開啟瀏覽器並填表").click()
         self.wait_outcome("h3:text-is('填寫結果')")

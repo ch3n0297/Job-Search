@@ -70,6 +70,13 @@ textarea { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 0.9
 table { width: 100%; border-collapse: collapse; }
 th, td { text-align: left; padding: 8px; border-bottom: 1px solid var(--line); vertical-align: top; }
 
+.filters { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: flex-end; margin: 12px 0; }
+.filters label { margin: 0; }
+.filters input[type=text], .filters select { width: auto; min-width: 12rem; }
+.filters select { display: block; margin-top: 4px; padding: 8px; font: inherit; }
+.refresh { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; margin: 8px 0; }
+.pager { display: flex; gap: 16px; margin: 16px 0; }
+
 .edit { border: 1px solid var(--line); border-radius: 8px; padding: 12px 20px; margin: 16px 0; }
 .edit .label { margin: 8px 0 0; font-size: 0.85rem; color: var(--muted); }
 .edit .before, .edit .after { margin: 2px 0 8px; }
@@ -80,5 +87,28 @@ th, td { text-align: left; padding: 8px; border-bottom: 1px solid var(--line); v
 .tag.accepted { color: var(--ok); }
 .tag.rejected { color: var(--error-line); }
 
+.progress { font-size: 0.9rem; font-weight: 400; color: var(--muted); margin-left: 8px; }
+.checks { list-style: none; padding: 0; margin: 12px 0; }
+.checks li { display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: baseline; padding: 6px 0; }
+.checks .mark {
+  display: inline-block; min-width: 1.6rem; text-align: center; border-radius: 999px;
+  border: 1px solid var(--line); color: var(--muted);
+}
+.checks .check-detail { color: var(--muted); }
+.checks li[data-state=done] .mark { border-color: var(--ok); color: var(--ok); }
+.checks li[data-state=warn] .mark { background: var(--warn-bg); border-color: var(--warn-line); color: #8a6d00; }
+.checks li[data-state=current] .mark { background: var(--primary); border-color: var(--primary); color: #fff; }
+.checks li[data-state=current] .check-label { font-weight: 700; }
+.checks li[data-state=todo] .check-label { color: var(--muted); }
+.step-nav { display: flex; gap: 8px; margin: 24px 0 0; }
 .preview { width: 100%; height: 720px; border: 1px solid var(--line); margin-top: 16px; }
 .summary { font-weight: 700; }
+
+.dropzone {
+  border: 2px dashed var(--line); border-radius: 8px; padding: 16px 20px; margin: 12px 0;
+  text-align: center;
+}
+.dropzone.dragover { border-color: var(--primary); background: #eef4fc; }
+.dropzone label { cursor: pointer; color: var(--primary); }
+.dropzone p { margin: 4px 0 0; min-height: 1.6em; }
+.small { font-size: 0.85rem; }

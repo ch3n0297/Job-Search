@@ -3,20 +3,23 @@
 路由一律是一般的 def，讓 FastAPI 放到執行緒池跑；同步的 Playwright 不能在事件迴圈裡執行。
 """
 
+import json
 import re
 import uuid
 from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
+from urllib.parse import urlencode
 
 import httpx
 from fastapi import FastAPI, File, Form, Request, UploadFile
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import FileResponse, RedirectResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from playwright.sync_api import Error as PlaywrightError
+from pypdf import PdfReader
 from pypdf.errors import PyPdfError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
@@ -30,13 +33,18 @@ from jobapply.resume_md import facts_text, parse
 from jobapply.store import Store
 
 _HERE = Path(__file__).parent
+_PAGE_SIZE = 20
+_SPONSORSHIPS = ("yes", "no", "unknown")
+_FETCH_KEYS = ("boards", "california", "remote", "sponsorship", "keyword")
 _STATUSES = ("pending", "accepted", "rejected")
 _PROGRESS = {
     "draft": "草稿",
     "tailored": "已提出修改，等你確認",
     "rendered": "PDF 已產生",
     "filled": "申請表已填好",
+    "submitted": "已投遞",
 }
+_BIG_STEPS = (3, 4, 5)
 _STEP_LABELS = ["公版履歷", "職缺", "確認修改", "產生 PDF", "填申請表"]
 _NEED_RESUME = "請先在步驟一存好公版履歷"
 _HARD_VIOLATION = "這條修改加進了你履歷裡沒有的內容，不能接受"
@@ -100,6 +108,154 @@ def _summary(edits: list[Edit]) -> dict[str, int]:
     }
 
 
+def _error_step(path: str) -> int | None:
+    """出錯時要顯示哪個大步驟；None 就照預設規則。"""
+    if path.endswith("/render"):
+        return 4
+    return 5 if path.endswith(("/fill", "/submitted")) else None
+
+
+def _pdf_pages(path: Path) -> int | None:
+    """PDF 的頁數；讀不出來就是 None。"""
+    try:
+        return len(PdfReader(path).pages)
+    except (PyPdfError, OSError):
+        return None
+
+
+def _check(key: str, label: str, state: str, detail: str = "") -> dict[str, str]:
+    return {"key": key, "label": label, "state": state, "detail": detail}
+
+
+def _sequence(checks: list[dict[str, str]]) -> list[dict[str, str]]:
+    """第一個還沒完成的（todo）是 current；做完的（done、warn）維持原樣。"""
+    first = next((c for c in checks if c["state"] == "todo"), None)
+    return [c | {"state": "current"} if c is first else c for c in checks]
+
+
+def _progress_text(checks: list[dict[str, str]]) -> str:
+    finished = sum(c["state"] in ("done", "warn") for c in checks)
+    return f"完成 {finished}／{len(checks)}"
+
+
+def _pages_check(has_pdf: bool, pages: int | None, source_pages: int | None) -> dict[str, str]:
+    label = "檢查頁數"
+    if not has_pdf:
+        return _check("pages", label, "todo")
+    if pages is None:
+        return _check("pages", label, "warn", "讀不出頁數，請自己打開預覽確認。")
+    if source_pages is None:
+        return _check("pages", label, "done", f"產出 {pages} 頁")
+    if pages > source_pages:
+        detail = (
+            f"產出 {pages} 頁，公版只有 {source_pages} 頁。可以回步驟三少接受幾條修改，再重新產生。"
+        )
+        return _check("pages", label, "warn", detail)
+    if pages == source_pages:
+        return _check("pages", label, "done", f"產出 {pages} 頁，和公版一樣")
+    return _check("pages", label, "done", f"產出 {pages} 頁，公版 {source_pages} 頁")
+
+
+def render_checks(item: Application, source_pages: int | None) -> list[dict[str, str]]:
+    """步驟四的小 checkpoint。"""
+    summary = _summary(item.edits)
+    has_pdf = item.pdf_path is not None
+    if summary["pending"]:
+        decided = _check(
+            "decided", "每條修改都已決定", "todo", f"還有 {summary['pending']} 條待確認"
+        )
+    else:
+        detail = (
+            f"已接受 {summary['accepted']} 條、已拒絕 {summary['rejected']} 條、"
+            f"不能接受 {summary['blocked']} 條"
+        )
+        decided = _check("decided", "每條修改都已決定", "done", detail)
+    done_if_pdf = "done" if has_pdf else "todo"
+    return _sequence(
+        [
+            decided,
+            _check(
+                "applied",
+                "套用修改並檢查履歷結構",
+                done_if_pdf,
+                f"套用了 {summary['accepted']} 條修改" if has_pdf else "",
+            ),
+            _check("rendered", "排版成 PDF", done_if_pdf),
+            _pages_check(has_pdf, item.pdf_pages, source_pages),
+            _check("preview", "預覽與下載", done_if_pdf),
+        ]
+    )
+
+
+def fill_checks(
+    item: Application, profile: Profile, report: FillReport | None
+) -> list[dict[str, str]]:
+    """步驟五的小 checkpoint。"""
+    names = {"first_name": "名", "last_name": "姓", "email": "Email"}
+    missing = [label for field, label in names.items() if not getattr(profile, field)]
+    profile_check = (
+        _check("profile", "基本資料", "todo", "還缺：" + "、".join(missing))
+        if missing
+        else _check("profile", "基本資料", "done")
+    )
+    opened = _check("opened", "開啟申請頁並填欄位", "todo")
+    resume = _check("resume", "附上履歷", "todo")
+    released = _check("released", "你檢查內容並解除保護", "todo")
+    if report is not None:
+        opened = _check(
+            "opened",
+            opened["label"],
+            "done",
+            f"填了 {len(report.filled)} 個欄位，跳過 {len(report.skipped)} 個",
+        )
+        attached = any(action.kind == "file" for action in report.filled)
+        resume = _check(
+            "resume",
+            resume["label"],
+            "done" if attached else "warn",
+            "" if attached else "沒有附上履歷檔，請在視窗裡自己選一次。",
+        )
+        if report.released:
+            released = _check("released", released["label"], "done")
+        else:
+            released["detail"] = "這次沒有解除保護，沒有送出任何東西。"
+    if item.submitted_at:
+        stamp = item.submitted_at.replace("T", " ")
+        submitted = _check("submitted", "你送出後標記已投遞", "done", f"已在 {stamp} 標記投遞")
+    else:
+        submitted = _check("submitted", "你送出後標記已投遞", "todo")
+    return _sequence([profile_check, opened, resume, released, submitted])
+
+
+def _filter_jobs(
+    jobs: list[Job], q: str, company: str, sponsorship: str, remote: bool
+) -> list[Job]:
+    """關鍵字不分大小寫，比對公司、職稱、地點任一；其餘條件空字串或 False 就是沒填。"""
+    needle = q.strip().lower()
+    return [
+        job
+        for job in jobs
+        if (not needle or any(needle in f.lower() for f in (job.company, job.title, job.location)))
+        and (not company or job.company == company)
+        and (not sponsorship or job.sponsorship == sponsorship)
+        and (not remote or job.remote)
+    ]
+
+
+def _paginate[T](items: list[T], page: int, size: int) -> tuple[list[T], int, int]:
+    """回傳 (這一頁的項目, 夾到合法範圍的頁碼, 總頁數)；沒有項目時也算一頁。"""
+    pages = max(1, -(-len(items) // size))
+    page = min(max(page, 1), pages)
+    return items[(page - 1) * size : page * size], page, pages
+
+
+def _page_number(text: str) -> int:
+    try:
+        return int(text)
+    except ValueError:
+        return 1
+
+
 def _safe_next(target: str) -> str:
     """只接受本站內的路徑，避免被拿來轉到別的網站。"""
     return target if target.startswith("/") and not target.startswith("//") else "/"
@@ -116,7 +272,6 @@ def create_app(
 ) -> FastAPI:
     run_filler = filler or default_filler
     app = FastAPI(title="履歷小幫手")
-    app.state.reports = {}
     app.mount("/static", StaticFiles(directory=_HERE / "static"), name="static")
     templates = Jinja2Templates(directory=_HERE / "templates")
 
@@ -136,9 +291,9 @@ def create_app(
         if application:
             done[3] = not any(e.status == "pending" and not e.violations for e in application.edits)
             done[4] = application.pdf_path is not None
-            done[5] = application.status == "filled"
-        links = {1: "/resume", 2: "/jobs", 3: base and f"{base}#edits"}
-        links |= {4: base and f"{base}#pdf", 5: base and f"{base}#fill"}
+            done[5] = application.status in ("filled", "submitted")
+        links = {1: "/resume", 2: "/jobs"}
+        links |= {n: base and f"{base}?step={n}" for n in _BIG_STEPS}
         return [
             {
                 "number": n,
@@ -158,7 +313,10 @@ def create_app(
         for item in store.list_applications():
             job = by_id.get(item.job_id) or store.get_job(item.job_id)
             title = f"{job.company}：{job.title}" if job else "（這則職缺已經不在了）"
-            rows.append({"id": item.id, "title": title, "progress": _PROGRESS[item.status]})
+            progress = _PROGRESS[item.status]
+            if item.submitted_at:
+                progress = f"{progress}（{item.submitted_at[:10]}）"
+            rows.append({"id": item.id, "title": title, "progress": progress})
         if resume is None:
             step = {"label": "第一步：匯入公版履歷", "href": "/resume"}
         elif rows:
@@ -174,6 +332,15 @@ def create_app(
         }
         return show(request, "home.html", 0, context, status)
 
+    def source_pdf() -> Path | None:
+        """記下的原始 PDF；沒有紀錄、檔案不見、或不在 uploads 底下都是 None。"""
+        raw = store.get_meta("resume_source_pdf")
+        if raw is None:
+            return None
+        path = Path(raw).resolve()
+        inside = path.is_relative_to((data_dir / "uploads").resolve())
+        return path if inside and path.is_file() else None
+
     def resume_page(
         request: Request,
         markdown: str | None = None,
@@ -188,8 +355,16 @@ def create_app(
             "markdown": store.get_resume() or "" if markdown is None else markdown,
             "imported": imported,
             "has_resume": store.get_resume() is not None,
+            "source_name": (
+                store.get_meta("resume_source_name") or "resume.pdf" if source_pdf() else None
+            ),
+            "data_dir": data_dir.resolve(),
         }
         return show(request, "resume.html", 1, context, status)
+
+    def load_last_fetch() -> dict[str, Any] | None:
+        raw = store.get_meta("last_fetch")
+        return None if raw is None else json.loads(raw)
 
     def jobs_page(
         request: Request,
@@ -197,6 +372,11 @@ def create_app(
         form: dict[str, Any] | None = None,
         error: str | None = None,
         status: int = 200,
+        q: str = "",
+        company: str = "",
+        sponsorship: str = "",
+        remote: bool = False,
+        page: int = 1,
     ) -> Response:
         defaults = {
             "boards": "\n".join(f"{source}:{board}" for source, board in DEFAULT_BOARDS),
@@ -209,17 +389,43 @@ def create_app(
             "url": "",
             "text": "",
         }
+        last = load_last_fetch()
+        previous = {key: last[key] for key in _FETCH_KEYS} if last else {}
+        saved_jobs = store.list_jobs()
+        sponsorship = sponsorship if sponsorship in _SPONSORSHIPS else ""
+        matched = _filter_jobs(saved_jobs, q, company, sponsorship, remote)
+        rows, page, pages = _paginate(matched, page, _PAGE_SIZE)
+        filters = {"q": q.strip(), "company": company, "sponsorship": sponsorship}
+        filters |= {"remote": "1" if remote else ""}
+
+        def page_href(number: int) -> str:
+            kept = {key: value for key, value in filters.items() if value}
+            return "/jobs?" + urlencode(kept | {"page": number})
+
         context = {
             "error": error,
             "fetch_result": fetch_result,
-            "form": defaults | (form or {}),
-            "jobs": store.list_jobs(),
+            "form": defaults | previous | (form or {}),
+            "jobs": rows,
+            "total": len(saved_jobs),
+            "matched": len(matched),
+            "companies": sorted({job.company for job in saved_jobs}),
+            "filters": filters,
+            "page": page,
+            "pages": pages,
+            "prev_href": page_href(page - 1) if page > 1 else None,
+            "next_href": page_href(page + 1) if page < pages else None,
+            "last_fetch_at": last["at"].replace("T", " ") if last else None,
             "has_resume": store.get_resume() is not None,
         }
         return show(request, "jobs.html", 2, context, status)
 
     def application_page(
-        request: Request, item: Application, error: str | None = None, status: int = 200
+        request: Request,
+        item: Application,
+        error: str | None = None,
+        status: int = 200,
+        step: int | None = None,
     ) -> Response:
         job = store.get_job(item.job_id)
         base_text = facts_text(store.get_resume() or "")
@@ -234,6 +440,12 @@ def create_app(
         current = 3
         if summary["pending"] == 0:
             current = 5 if item.pdf_path else 4
+        current = step or current
+        source = source_pdf()
+        profile = store.get_profile()
+        report = FillReport.model_validate(item.fill_report) if item.fill_report else None
+        step4 = render_checks(item, _pdf_pages(source) if source else None)
+        step5 = fill_checks(item, profile, report)
         context = {
             "error": error,
             "application": item,
@@ -241,9 +453,14 @@ def create_app(
             "cards": cards,
             "summary": summary,
             "has_pdf": item.pdf_path is not None,
-            "profile": store.get_profile(),
-            "report": app.state.reports.get(item.id),
+            "can_render": summary["pending"] == 0,
+            "profile": profile,
+            "report": report,
             "default_url": (job.apply_url or job.url) if job else "",
+            "render_checks": step4,
+            "render_progress": _progress_text(step4),
+            "fill_checks": step5,
+            "fill_progress": _progress_text(step5),
         }
         return show(request, "application.html", current, context, status)
 
@@ -258,7 +475,8 @@ def create_app(
             return jobs_page(request, form=extra, error=message, status=status)
         item = store.get_application(found[1]) if found else None
         if item is not None:
-            return application_page(request, item, error=message, status=status)
+            step = _error_step(path)
+            return application_page(request, item, error=message, status=status, step=step)
         return home_page(request, error=message, status=status)
 
     for kind in (
@@ -285,8 +503,10 @@ def create_app(
     def change_edits(item: Application, edits: list[Edit]) -> None:
         """改了修改清單，已產生的 PDF 就過期了：退回「待產生」。"""
         update: dict[str, Any] = {"edits": edits}
-        if item.status in ("rendered", "filled"):
-            update |= {"status": "tailored", "pdf_path": None}
+        if item.status in ("rendered", "filled", "submitted"):
+            update |= {"pdf_path": None, "pdf_pages": None, "fill_report": None}
+            if item.status != "submitted":  # 已投遞的標記是使用者自己的紀錄，不退回
+                update["status"] = "tailored"
         store.save_application(item.model_copy(update=update))
 
     @app.get("/")
@@ -307,7 +527,36 @@ def create_app(
         path = uploads / f"{uuid.uuid4().hex[:12]}.pdf"
         path.write_bytes(data)
         result = resume_import.to_markdown(resume_import.pdf_text(path), llm)
+        store.set_meta("resume_source_pdf", str(path))
+        store.set_meta("resume_source_name", file.filename or "resume.pdf")
         return resume_page(request, markdown=result.markdown, imported=result)
+
+    @app.get("/resume/source.pdf")
+    def resume_source() -> Response:
+        path = source_pdf()
+        if path is None:
+            raise UserError("還沒有上傳過履歷 PDF。", 404)
+        return FileResponse(
+            path,
+            media_type="application/pdf",
+            headers={
+                "Cache-Control": "no-store",
+                "Content-Disposition": 'inline; filename="resume-source.pdf"',
+            },
+        )
+
+    @app.get("/resume/preview")
+    def resume_preview() -> Response:
+        resume = store.get_resume()
+        if resume is None:
+            raise UserError("還沒有儲存公版履歷。", 404)
+        return HTMLResponse(
+            render.to_html(resume),
+            headers={
+                "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'",
+                "Cache-Control": "no-store",
+            },
+        )
 
     @app.post("/resume")
     def resume_save(markdown: Annotated[str, Form()]) -> Response:
@@ -320,8 +569,46 @@ def create_app(
         return redirect("/resume?saved=1")
 
     @app.get("/jobs")
-    def jobs_form(request: Request) -> Response:
-        return jobs_page(request)
+    def jobs_form(
+        request: Request,
+        q: str = "",
+        company: str = "",
+        sponsorship: str = "",
+        remote: str = "",
+        page: str = "",
+    ) -> Response:
+        return jobs_page(
+            request,
+            q=q,
+            company=company,
+            sponsorship=sponsorship,
+            remote=remote == "1",
+            page=_page_number(page),
+        )
+
+    def fetch_and_save(form: dict[str, Any]) -> dict[str, Any]:
+        """照這組設定從看板抓職缺、存下符合的，並記下設定與時間給「更新職缺」用。"""
+        pairs = parse_boards(form["boards"])
+        if not pairs:
+            raise UserError("請至少填一個看板，格式是「來源:代號」，如 greenhouse:vercel。", **form)
+        found: list[Job] = []
+        failures: list[tuple[str, str]] = []
+        for source, board in pairs:
+            try:
+                found.extend(fetcher(source, board))
+            except (jobs.JobSourceError, ValueError, httpx.HTTPError) as exc:
+                failures.append((f"{source}:{board}", str(exc) or type(exc).__name__))
+        kept = jobs.filter_jobs(
+            found,
+            california=form["california"],
+            include_remote=form["remote"],
+            need_sponsorship=form["sponsorship"],
+            keyword=form["keyword"].strip(),
+        )
+        saved = store.upsert_jobs(kept)
+        at = datetime.now().isoformat(timespec="seconds")
+        store.set_meta("last_fetch", json.dumps(form | {"at": at}))
+        return {"saved": saved, "fetched": len(found), "failures": failures}
 
     @app.post("/jobs/fetch")
     def jobs_fetch(
@@ -339,26 +626,15 @@ def create_app(
             "sponsorship": sponsorship,
             "keyword": keyword,
         }
-        pairs = parse_boards(boards)
-        if not pairs:
-            raise UserError("請至少填一個看板，格式是「來源:代號」，如 greenhouse:vercel。", **form)
-        found: list[Job] = []
-        failures: list[tuple[str, str]] = []
-        for source, board in pairs:
-            try:
-                found.extend(fetcher(source, board))
-            except (jobs.JobSourceError, ValueError, httpx.HTTPError) as exc:
-                failures.append((f"{source}:{board}", str(exc) or type(exc).__name__))
-        kept = jobs.filter_jobs(
-            found,
-            california=california,
-            include_remote=remote,
-            need_sponsorship=sponsorship,
-            keyword=keyword.strip(),
-        )
-        saved = store.upsert_jobs(kept)
-        result = {"saved": saved, "fetched": len(found), "failures": failures}
-        return jobs_page(request, fetch_result=result, form=form)
+        return jobs_page(request, fetch_result=fetch_and_save(form), form=form)
+
+    @app.post("/jobs/refresh")
+    def jobs_refresh(request: Request) -> Response:
+        last = load_last_fetch()
+        if last is None:
+            raise UserError("還沒有從看板找過職缺，請先用「從看板找」。")
+        form = {key: last[key] for key in _FETCH_KEYS}
+        return jobs_page(request, fetch_result=fetch_and_save(form), form=form)
 
     @app.post("/jobs/manual")
     def jobs_manual(
@@ -397,8 +673,9 @@ def create_app(
         return redirect(f"/applications/{item.id}")
 
     @app.get("/applications/{app_id}")
-    def application_view(request: Request, app_id: str) -> Response:
-        return application_page(request, get_application(app_id))
+    def application_view(request: Request, app_id: str, step: str = "") -> Response:
+        chosen = int(step) if step in ("3", "4", "5") else None
+        return application_page(request, get_application(app_id), step=chosen)
 
     @app.post("/applications/{app_id}/edits/{edit_id}")
     def edit_status(app_id: str, edit_id: str, status: Annotated[str, Form()]) -> Response:
@@ -412,7 +689,7 @@ def create_app(
             raise UserError(_HARD_VIOLATION + "。")
         changed = target.model_copy(update={"status": status})
         change_edits(item, [changed if e is target else e for e in item.edits])
-        return redirect(f"/applications/{app_id}#edit-{edit_id}")
+        return redirect(f"/applications/{app_id}?step=3#edit-{edit_id}")
 
     @app.post("/applications/{app_id}/accept-clean")
     def accept_clean(app_id: str) -> Response:
@@ -426,7 +703,7 @@ def create_app(
                 for e in item.edits
             ],
         )
-        return redirect(f"/applications/{app_id}#edits")
+        return redirect(f"/applications/{app_id}?step=3")
 
     @app.post("/applications/{app_id}/render")
     def application_render(app_id: str) -> Response:
@@ -434,13 +711,18 @@ def create_app(
         resume = store.get_resume()
         if resume is None:
             raise UserError(_NEED_RESUME + "。")
+        if _summary(item.edits)["pending"]:
+            raise UserError("還有待確認的修改，請先在步驟三決定。")
         markdown = tailor.apply(resume, item.edits)
         folder = data_dir / "applications" / item.id
         folder.mkdir(parents=True, exist_ok=True)
         (folder / "resume.md").write_text(markdown, encoding="utf-8")
         pdf = pdf_renderer(render.to_html(markdown), folder / "resume.pdf")
-        store.save_application(item.model_copy(update={"status": "rendered", "pdf_path": str(pdf)}))
-        return redirect(f"/applications/{app_id}#pdf")
+        update = {"pdf_path": str(pdf), "pdf_pages": _pdf_pages(pdf)}
+        if item.status != "submitted":
+            update["status"] = "rendered"
+        store.save_application(item.model_copy(update=update))
+        return redirect(f"/applications/{app_id}?step=4")
 
     @app.get("/applications/{app_id}/resume.pdf")
     def application_pdf(app_id: str) -> Response:
@@ -487,8 +769,24 @@ def create_app(
         if item.pdf_path is None or not Path(item.pdf_path).is_file():
             raise UserError("請先產生 PDF，再填申請表。")
         report = run_filler(url.strip(), store.get_profile(), item.pdf_path)
-        app.state.reports[item.id] = report
-        store.save_application(item.model_copy(update={"status": "filled"}))
-        return redirect(f"/applications/{app_id}#fill")
+        update: dict[str, Any] = {"fill_report": report.model_dump()}
+        if item.status != "submitted":
+            update["status"] = "filled"
+        store.save_application(item.model_copy(update=update))
+        return redirect(f"/applications/{app_id}?step=5")
+
+    @app.post("/applications/{app_id}/submitted")
+    def application_submitted(app_id: str, done: Annotated[Literal["0", "1"], Form()]) -> Response:
+        item = get_application(app_id)
+        if done == "1":
+            if item.pdf_path is None:
+                raise UserError("請先產生 PDF，再標記已投遞。")
+            at = datetime.now().isoformat(timespec="seconds")
+            update: dict[str, Any] = {"status": "submitted", "submitted_at": at}
+        else:
+            back = "filled" if item.fill_report else "rendered" if item.pdf_path else "tailored"
+            update = {"status": back, "submitted_at": None}
+        store.save_application(item.model_copy(update=update))
+        return redirect(f"/applications/{app_id}?step=5")
 
     return app

@@ -1,6 +1,19 @@
 {% extends "base.html" %}
 {% block content %}
 {% set labels = {"pending": "待確認", "accepted": "已接受", "rejected": "已拒絕"} %}
+{% set base = "/applications/" ~ application.id %}
+{% macro checklist(checks) %}
+<ol class="checks">
+  {% for check in checks %}
+  <li data-check="{{ check.key }}" data-state="{{ check.state }}">
+    <b class="mark">{% if check.state == "done" %}✓{% elif check.state == "warn" %}!{% else %}{{ loop.index }}{% endif %}</b>
+    <span class="check-label">{{ check.label }}</span>
+    {% if check.detail %}<span class="check-detail">{{ check.detail }}</span>{% endif %}
+    {% if check.key == "decided" and check.state != "done" %}<a href="{{ base }}?step=3">回步驟三決定</a>{% endif %}
+  </li>
+  {% endfor %}
+</ol>
+{% endmacro %}
 <section class="card">
   <h1>{% if job %}{{ job.company }}：{{ job.title }}{% else %}（這則職缺已經不在了）{% endif %}</h1>
   {% if job %}
@@ -15,13 +28,14 @@
   {% endif %}
 </section>
 
+{% if current == 3 %}
 <section id="edits">
   <h2>步驟三：確認修改</h2>
   {% if cards %}
   <p class="summary">
     共 {{ summary.total }} 條修改：已接受 {{ summary.accepted }}、已拒絕 {{ summary.rejected }}、待確認 {{ summary.pending }}、不能接受 {{ summary.blocked }}
   </p>
-  <form method="post" action="/applications/{{ application.id }}/accept-clean">
+  <form method="post" action="{{ base }}/accept-clean">
     <button class="button secondary" type="submit">接受所有沒問題的</button>
   </form>
   {% for card in cards %}
@@ -50,17 +64,17 @@
     {% endif %}
     <div class="actions">
       {% if edit.status == "pending" %}
-      <form method="post" action="/applications/{{ application.id }}/edits/{{ edit.id }}">
+      <form method="post" action="{{ base }}/edits/{{ edit.id }}">
         <input type="hidden" name="status" value="accepted">
         <button class="button primary small" type="submit" {{ 'disabled' if edit.violations }}>接受</button>
       </form>
       {% if edit.violations %}<span class="muted">這條修改加進了你履歷裡沒有的內容，不能接受</span>{% endif %}
-      <form method="post" action="/applications/{{ application.id }}/edits/{{ edit.id }}">
+      <form method="post" action="{{ base }}/edits/{{ edit.id }}">
         <input type="hidden" name="status" value="rejected">
         <button class="button secondary small" type="submit">拒絕</button>
       </form>
       {% else %}
-      <form method="post" action="/applications/{{ application.id }}/edits/{{ edit.id }}">
+      <form method="post" action="{{ base }}/edits/{{ edit.id }}">
         <input type="hidden" name="status" value="pending">
         <button class="button secondary small" type="submit">改回待確認</button>
       </form>
@@ -71,27 +85,36 @@
   {% else %}
   <p>模型認為這份履歷不用為這則職缺修改</p>
   {% endif %}
+  <p class="step-nav"><a class="button secondary" href="{{ base }}?step=4">下一步</a></p>
 </section>
-
+{% elif current == 4 %}
 <section id="pdf">
-  <h2>步驟四：產生 PDF</h2>
+  <h2>步驟四：產生 PDF <span class="progress">{{ render_progress }}</span></h2>
+  {{ checklist(render_checks) }}
   <p class="muted">只有你接受的修改會套用到履歷上。</p>
-  <form method="post" action="/applications/{{ application.id }}/render">
-    <button class="button {{ 'secondary' if has_pdf else 'primary' }}" type="submit">
+  <form method="post" action="{{ base }}/render">
+    <button class="button {{ 'secondary' if has_pdf else 'primary' }}" type="submit" {{ 'disabled' if not can_render }}>
       {{ "重新產生 PDF" if has_pdf else "產生 PDF" }}
     </button>
+    {% if not can_render %}<span class="muted">先決定每一條修改</span>{% endif %}
   </form>
   {% if has_pdf %}
-  <iframe class="preview" title="履歷預覽" src="/applications/{{ application.id }}/resume.pdf"></iframe>
+  <p><a href="{{ base }}/resume.pdf" download>下載 PDF</a></p>
+  <iframe class="preview" title="履歷預覽" src="{{ base }}/resume.pdf"></iframe>
   {% endif %}
+  <p class="step-nav">
+    <a class="button secondary" href="{{ base }}?step=3">上一步</a>
+    <a class="button secondary" href="{{ base }}?step=5">下一步</a>
+  </p>
 </section>
-
+{% else %}
 <section id="fill">
-  <h2>步驟五：填申請表</h2>
+  <h2>步驟五：填申請表 <span class="progress">{{ fill_progress }}</span></h2>
   <p>工具會開一個瀏覽器視窗、幫你填好欄位並附上履歷，然後停下來。視窗上方會有一條提示列：保護開著的時候，這個頁面送不出任何東西。檢查完內容後，按提示列上的「解除保護」，再自己按網站的送出鍵。工具不會替你送出申請。做完把那個視窗關掉，這一頁就會顯示結果。</p>
+  {{ checklist(fill_checks) }}
   <form method="post" action="/profile" class="card">
     <h3>你的基本資料</h3>
-    <input type="hidden" name="next" value="/applications/{{ application.id }}#fill">
+    <input type="hidden" name="next" value="{{ base }}?step=5">
     <div class="grid">
       <label>名 <input type="text" name="first_name" value="{{ profile.first_name }}"></label>
       <label>姓 <input type="text" name="last_name" value="{{ profile.last_name }}"></label>
@@ -104,7 +127,7 @@
     </div>
     <button class="button secondary" type="submit">儲存基本資料</button>
   </form>
-  <form method="post" action="/applications/{{ application.id }}/fill" data-busy-text="處理中，大約需要十到三十秒…">
+  <form method="post" action="{{ base }}/fill" data-busy-text="處理中，大約需要十到三十秒…">
     <label>申請頁網址 <input type="text" name="url" value="{{ default_url }}"></label>
     <button class="button primary" type="submit" {{ 'disabled' if not has_pdf }}>開啟瀏覽器並填表</button>
     {% if not has_pdf %}<span class="muted">先完成步驟四產生 PDF</span>{% endif %}
@@ -135,8 +158,19 @@
     <ul>{% for item in report.skipped %}<li>{{ item }}</li>{% endfor %}</ul>
     {% endif %}
   </div>
-  {% elif application.status == "filled" %}
-  <p class="muted">這份申請已經填過；填寫結果在伺服器重新啟動後不會保留。</p>
   {% endif %}
+
+  <form method="post" action="{{ base }}/submitted">
+    {% if application.submitted_at %}
+    <input type="hidden" name="done" value="0">
+    <button class="button secondary" type="submit">取消已投遞的標記</button>
+    {% else %}
+    <input type="hidden" name="done" value="1">
+    <button class="button primary" type="submit" {{ 'disabled' if not has_pdf }}>我已經送出，標記為已投遞</button>
+    {% endif %}
+    <span class="muted">工具不會替你送出，也看不到你有沒有送出；這個標記只是你自己的紀錄。</span>
+  </form>
+  <p class="step-nav"><a class="button secondary" href="{{ base }}?step=4">上一步</a></p>
 </section>
+{% endif %}
 {% endblock %}

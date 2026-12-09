@@ -1,6 +1,6 @@
 """所有模組共用的資料模型。"""
 
-from typing import Literal, Self
+from typing import Any, Literal, Self
 
 from pydantic import BaseModel, model_validator
 
@@ -81,7 +81,10 @@ class Edit(BaseModel):
 class Application(BaseModel):
     id: str
     job_id: str
-    status: Literal["draft", "tailored", "rendered", "filled"] = "draft"
+    status: Literal["draft", "tailored", "rendered", "filled", "submitted"] = "draft"
     edits: list[Edit] = []
     pdf_path: str | None = None
+    pdf_pages: int | None = None
+    fill_report: dict[str, Any] | None = None  # 最近一次填表的 FillReport.model_dump()
+    submitted_at: str | None = None  # 使用者自己標記已投遞的時間
     created_at: str

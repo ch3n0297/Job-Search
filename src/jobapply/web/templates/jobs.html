@@ -49,7 +49,41 @@
   </section>
 </div>
 
-<h2>已存的職缺（{{ jobs|length }}）</h2>
+<h2>已存的職缺（共 {{ total }} 則）</h2>
+{% if last_fetch_at %}
+<form class="refresh" method="post" action="/jobs/refresh" data-busy-text="處理中，大約需要十到三十秒…">
+  <span class="muted">上次更新：{{ last_fetch_at }}</span>
+  <button class="button secondary small" type="submit">更新職缺</button>
+</form>
+{% else %}
+<p class="muted">還沒有從看板找過職缺。</p>
+{% endif %}
+{% if total %}
+<form class="filters" method="get" action="/jobs">
+  <label>查詢
+    <input type="text" name="q" value="{{ filters.q }}" placeholder="公司、職稱或地點">
+  </label>
+  <label>公司
+    <select name="company">
+      <option value="">全部公司</option>
+      {% for name in companies %}
+      <option value="{{ name }}" {{ 'selected' if name == filters.company }}>{{ name }}</option>
+      {% endfor %}
+    </select>
+  </label>
+  <label>簽證贊助
+    <select name="sponsorship">
+      {% for value, text in [("", "全部"), ("yes", "有提供"), ("no", "不提供"), ("unknown", "不明")] %}
+      <option value="{{ value }}" {{ 'selected' if value == filters.sponsorship }}>{{ text }}</option>
+      {% endfor %}
+    </select>
+  </label>
+  <label class="inline"><input type="checkbox" name="remote" value="1" {{ 'checked' if filters.remote }}> 只看遠端</label>
+  <button class="button primary small" type="submit">套用</button>
+  <a href="/jobs">清除條件</a>
+</form>
+<p class="muted">符合條件 {{ matched }} 則，第 {{ page }}／{{ pages }} 頁</p>
+{% endif %}
 {% if jobs %}
 <table>
   <thead>
@@ -78,6 +112,14 @@
   {% endfor %}
   </tbody>
 </table>
+{% if pages > 1 %}
+<nav class="pager">
+  {% if prev_href %}<a href="{{ prev_href }}">上一頁</a>{% else %}<span class="muted">上一頁</span>{% endif %}
+  {% if next_href %}<a href="{{ next_href }}">下一頁</a>{% else %}<span class="muted">下一頁</span>{% endif %}
+</nav>
+{% endif %}
+{% elif total %}
+<p class="muted">沒有符合條件的職缺。<a href="/jobs">清除條件</a></p>
 {% else %}
 <p class="muted">還沒有職缺。從上面找，或直接貼一則。</p>
 {% endif %}

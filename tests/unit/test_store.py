@@ -96,6 +96,24 @@ def test_upsert_jobs_same_id_does_not_duplicate(store: Store) -> None:
     assert updated.title == "Staff Engineer"
 
 
+def test_meta_missing_then_overwritten_and_kept_after_reopen(tmp_path: Path) -> None:
+    path = tmp_path / "db.sqlite"
+    first = Store(path)
+    assert first.get_meta("last_fetch") is None
+    first.set_meta("last_fetch", "one")
+    first.set_meta("last_fetch", "two")
+    first.set_meta("other", "x")
+    assert first.get_meta("last_fetch") == "two"
+    assert first.get_meta("other") == "x"
+    first.close()
+
+    reopened = Store(path)
+    try:
+        assert reopened.get_meta("last_fetch") == "two"
+    finally:
+        reopened.close()
+
+
 def test_save_application_updates_same_id(store: Store) -> None:
     store.save_application(make_app("a1", "2026-12-01"))
     store.save_application(make_app("a1", "2026-12-01", status="tailored"))

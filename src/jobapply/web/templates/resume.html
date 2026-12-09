@@ -6,9 +6,16 @@
   <p class="muted">選一個你現有的履歷 PDF，模型會幫你整理成下面的 Markdown。整理後請自己校對一遍。</p>
   <form method="post" action="/resume/import" enctype="multipart/form-data"
         data-busy-text="處理中，大約需要十到三十秒…">
-    <input type="file" name="file" accept="application/pdf,.pdf" required>
+    <div class="dropzone" data-dropzone>
+      <label for="resume-file">把履歷 PDF 拖到這裡，或按一下選擇檔案</label>
+      <input id="resume-file" type="file" name="file" accept="application/pdf,.pdf" required>
+      <p data-dropzone-name aria-live="polite"></p>
+    </div>
     <button class="button secondary" type="submit">匯入 PDF</button>
   </form>
+  {% if source_name %}
+  <p><a href="/resume/source.pdf" target="_blank" rel="noopener noreferrer">開啟上次上傳的原始 PDF（{{ source_name }}）</a></p>
+  {% endif %}
 </section>
 
 {% if imported %}
@@ -33,6 +40,12 @@
   </form>
 </section>
 {% if has_resume %}
+<section class="card">
+  <h2>排版預覽</h2>
+  <p class="muted">這是目前存好的版本排版後的樣子；改了上面的文字要先儲存才會更新。</p>
+  <iframe class="preview" sandbox title="公版履歷排版預覽" src="/resume/preview"></iframe>
+</section>
 <p><a class="button secondary" href="/jobs">下一步：找職缺</a></p>
 {% endif %}
+<p class="muted small">檔案位置：資料夾 {{ data_dir }}。上傳的 PDF 在 <code>uploads/</code>、每份申請產出的 PDF 在 <code>applications/</code>、其他資料在 <code>jobapply.db</code>。</p>
 {% endblock %}

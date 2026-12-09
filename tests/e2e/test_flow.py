@@ -211,7 +211,7 @@ def save_resume(page: Page, base: str, markdown: str = RESUME) -> None:
 
 def paste_job(page: Page, base: str, company: str = "Acme", title: str = "Engineer") -> None:
     page.goto(f"{base}/jobs")
-    page.get_by_label("公司").fill(company)
+    page.locator("form[action='/jobs/manual']").get_by_label("公司").fill(company)
     page.get_by_label("職稱", exact=True).fill(title)
     page.get_by_label("職缺內文").fill(POSTING)
     page.get_by_role("button", name="存下這則職缺").click()
@@ -286,8 +286,21 @@ def test_full_flow_from_pasted_resume_to_filled_form(
     expect(edit_card(page, "e3").locator(".tag")).to_have_text("已接受")
     assert done_steps(page) == ["公版履歷", "職缺", "確認修改"]
 
+    page.get_by_role("link", name="下一步", exact=True).click()
+    expect(page.get_by_role("heading", name=re.compile("步驟四"))).to_be_visible()
+    expect(page.locator("#edits")).to_have_count(0)
+    states = page.locator("[data-check]")
+    assert states.evaluate_all("els => els.map(e => e.dataset.state)") == [
+        "done",
+        "current",
+        "todo",
+        "todo",
+        "todo",
+    ]
     page.get_by_role("button", name="產生 PDF", exact=True).click()
     expect(page.get_by_title("履歷預覽")).to_be_attached()
+    assert states.evaluate_all("els => els.map(e => e.dataset.state)") == ["done"] * 5
+    expect(page.get_by_role("link", name="下載 PDF")).to_be_visible()
     assert done_steps(page) == ["公版履歷", "職缺", "確認修改", "產生 PDF"]
     text = pdf_text(page, base, app_id)
     assert "Successfully built a dashboard using React." in text
@@ -298,7 +311,10 @@ def test_full_flow_from_pasted_resume_to_filled_form(
     page.goto(base)
     expect(page.get_by_role("cell", name="PDF 已產生")).to_be_visible()
 
-    page.goto(f"{base}/applications/{app_id}")
+    page.goto(f"{base}/applications/{app_id}?step=4")
+    page.get_by_role("link", name="下一步", exact=True).click()
+    expect(page.get_by_role("heading", name=re.compile("步驟五"))).to_be_visible()
+    expect(page.locator("#pdf")).to_have_count(0)
     page.get_by_label("名", exact=True).fill("Jane")
     page.get_by_label("姓", exact=True).fill("Doe")
     page.get_by_label("Email").fill("jane@example.com")
@@ -317,8 +333,26 @@ def test_full_flow_from_pasted_resume_to_filled_form(
     assert "Resume/CV（履歷檔）" in filled
     assert apply_form.posts == 0
     assert done_steps(page) == ["公版履歷", "職缺", "確認修改", "產生 PDF", "填申請表"]
+    checks = page.locator("[data-check]")
+    assert dict(checks.evaluate_all("els => els.map(e => [e.dataset.check, e.dataset.state])")) == {
+        "profile": "done",
+        "opened": "done",
+        "resume": "done",
+        "released": "current",
+        "submitted": "todo",
+    }
     page.goto(base)
     expect(page.get_by_role("cell", name="申請表已填好")).to_be_visible()
+    assert apply_form.posts == 0
+
+    page.goto(f"{base}/applications/{app_id}?step=5")
+    page.get_by_role("button", name="我已經送出，標記為已投遞").click()
+    expect(page.get_by_role("button", name="取消已投遞的標記")).to_be_visible()
+    expect(page.locator("[data-check=submitted]")).to_have_attribute("data-state", "done")
+    page.goto(base)
+    expect(
+        page.get_by_role("cell", name=re.compile(r"^已投遞（\d{4}-\d{2}-\d{2}）$"))
+    ).to_be_visible()
     assert apply_form.posts == 0
 
 
@@ -341,6 +375,7 @@ def test_violating_edit_cannot_be_accepted(start_app: Callable[..., str], page: 
     expect(edit_card(page, "e1").locator(".tag")).to_have_text("已接受")
     expect(edit_card(page, "e2").locator(".tag")).to_have_text("待確認")
 
+    page.get_by_role("link", name="下一步", exact=True).click()
     page.get_by_role("button", name="產生 PDF", exact=True).click()
     expect(page.get_by_title("履歷預覽")).to_be_attached()
     text = pdf_text(page, base, app_id)
@@ -373,6 +408,60 @@ def test_find_jobs_from_boards_lists_failed_boards(
     assert not any("Broken" in row for row in rows)
 
 
+def test_filter_page_and_refresh_saved_jobs(start_app: Callable[..., str], page: Page) -> None:
+    calls: list[str] = []
+
+    def many_jobs(source: str, board: str) -> list[Job]:
+        calls.append(board)
+        if board == "beta":
+            return [make_job("beta", "Zeta Designer")]
+        extra = 1 if calls.count("acme") > 1 else 0  # 第二次更新時，看板上多了一則
+        return [make_job("acme", f"Role-{n:02d}") for n in range(1, 26 + extra)]
+
+    base = start_app(fetcher=many_jobs)
+    page.goto(f"{base}/jobs")
+    expect(page.get_by_text("還沒有從看板找過職缺。")).to_be_visible()
+    expect(page.get_by_role("button", name="更新職缺")).to_have_count(0)
+
+    page.get_by_label("看板清單").fill("greenhouse:acme\ngreenhouse:beta")
+    page.get_by_role("button", name="找職缺").click()
+    expect(page.get_by_text("這次從看板讀到 26 則")).to_be_visible()
+    expect(page.get_by_text("符合條件 26 則，第 1／2 頁")).to_be_visible()
+    expect(page.get_by_text("上次更新：")).to_be_visible()
+    assert page.locator("tbody tr").count() == 20
+    expect(page.get_by_role("link", name="上一頁")).to_have_count(0)
+    expect(page.get_by_text("上一頁")).to_be_visible()
+
+    page.get_by_role("link", name="下一頁").click()
+    expect(page.get_by_text("符合條件 26 則，第 2／2 頁")).to_be_visible()
+    assert page.locator("tbody tr").count() == 6
+    page.get_by_role("link", name="上一頁").click()
+    expect(page.get_by_text("第 1／2 頁")).to_be_visible()
+
+    filters = page.locator("form[action='/jobs'][method=get]")
+    filters.get_by_label("查詢").fill("zeta")
+    filters.get_by_role("button", name="套用").click()
+    expect(page.get_by_text("符合條件 1 則，第 1／1 頁")).to_be_visible()
+    assert "Zeta Designer" in page.locator("tbody tr").all_inner_texts()[0]
+    expect(filters.get_by_label("查詢")).to_have_value("zeta")
+
+    page.get_by_role("link", name="清除條件").click()
+    expect(page.get_by_text("符合條件 26 則，第 1／2 頁")).to_be_visible()
+    filters.get_by_label("公司").select_option(label="Beta")
+    filters.get_by_role("button", name="套用").click()
+    expect(page.get_by_text("符合條件 1 則，第 1／1 頁")).to_be_visible()
+    filters.get_by_label("查詢").fill("nothing-like-this")
+    filters.get_by_role("button", name="套用").click()
+    expect(page.get_by_text("沒有符合條件的職缺。")).to_be_visible()
+
+    page.get_by_role("link", name="清除條件").first.click()
+    expect(page.get_by_text("符合條件 26 則，第 1／2 頁")).to_be_visible()
+    page.get_by_role("button", name="更新職缺").click()
+    expect(page.get_by_text("這次從看板讀到 27 則")).to_be_visible()
+    expect(page.get_by_text("符合條件 27 則，第 1／2 頁")).to_be_visible()
+    assert calls == ["acme", "beta", "acme", "beta"]
+
+
 def test_import_pdf_fills_editor_and_saves_resume(
     start_app: Callable[..., str], tmp_path: Path, page: Page
 ) -> None:
@@ -391,6 +480,66 @@ def test_import_pdf_fills_editor_and_saves_resume(
     expect(page.get_by_text("已儲存公版履歷。")).to_be_visible()
     page.get_by_role("link", name="履歷小幫手").click()
     expect(page.get_by_text("公版履歷：已儲存")).to_be_visible()
+
+
+class CountingLLM:
+    """記下被呼叫幾次，再交給示範用的假後端。"""
+
+    name = "counting"
+
+    def __init__(self) -> None:
+        self.calls = 0
+        self.inner: FakeLLM = demo_llm()
+
+    def complete(self, system, user, schema):
+        self.calls += 1
+        return self.inner.complete(system, user, schema)
+
+
+DROP = """([name, type, bytes]) => {
+    const transfer = new DataTransfer();
+    transfer.items.add(new File([new Uint8Array(bytes)], name, { type }));
+    const zone = document.querySelector("[data-dropzone]");
+    for (const kind of ["dragover", "drop"]) {
+        zone.dispatchEvent(new DragEvent(kind, {
+            dataTransfer: transfer, bubbles: true, cancelable: true,
+        }));
+    }
+    return document.querySelector("[data-dropzone] input[type=file]").files.length;
+}"""
+
+
+def test_drop_pdf_on_resume_page_then_import_and_preview(
+    start_app: Callable[..., str], tmp_path: Path, page: Page
+) -> None:
+    llm = CountingLLM()
+    base = start_app(llm=llm)
+    sample = render_sample_pdf(tmp_path / "sample.pdf")
+    page.goto(f"{base}/resume")
+    expect(page.locator("[data-dropzone]")).to_be_visible()
+
+    assert page.evaluate(DROP, ["notes.txt", "text/plain", list(b"hello")]) == 0
+    expect(page.locator("[data-dropzone-name]")).to_have_text("只接受一個 PDF 檔。")
+
+    files = page.evaluate(DROP, ["sample.pdf", "application/pdf", list(sample.read_bytes())])
+    assert files == 1
+    expect(page.locator("[data-dropzone-name]")).to_have_text("已選擇：sample.pdf")
+    assert page.url == f"{base}/resume"
+    assert llm.calls == 0
+
+    page.get_by_role("button", name="匯入 PDF").click()
+    expect(page.get_by_text("這份 Markdown 還沒有儲存")).to_be_visible()
+    expect(page.get_by_role("textbox")).to_have_value(re.compile(r"^# Jane Doe"))
+    assert llm.calls == 1
+    expect(page.get_by_role("link", name="開啟上次上傳的原始 PDF（sample.pdf）")).to_be_visible()
+
+    page.get_by_role("button", name="儲存公版履歷").click()
+    expect(page.get_by_text("已儲存公版履歷。")).to_be_visible()
+    preview = page.frame_locator("iframe.preview")
+    expect(preview.get_by_text("Jane Doe").first).to_be_visible()
+    source = page.request.get(f"{base}/resume/source.pdf")
+    assert source.status == 200
+    assert source.body() == sample.read_bytes()
 
 
 def test_errors_show_pages_not_server_errors(start_app: Callable[..., str], page: Page) -> None:

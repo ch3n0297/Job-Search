@@ -28,6 +28,7 @@ CREATE TABLE IF NOT EXISTS applications (
     created_at TEXT NOT NULL,
     data TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 """
 
 
@@ -120,6 +121,20 @@ class Store:
             "SELECT data FROM applications ORDER BY created_at DESC, rowid DESC"
         ).fetchall()
         return [Application.model_validate_json(row[0]) for row in rows]
+
+    @_locked
+    def set_meta(self, key: str, value: str) -> None:
+        with self._conn:
+            self._conn.execute(
+                "INSERT INTO meta (key, value) VALUES (?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (key, value),
+            )
+
+    @_locked
+    def get_meta(self, key: str) -> str | None:
+        row = self._conn.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
+        return None if row is None else row[0]
 
     @_locked
     def close(self) -> None:

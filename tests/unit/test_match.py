@@ -73,8 +73,9 @@ def test_passes_needs_every_dimension_at_least_min_each() -> None:
 
 
 def test_passes_needs_total_at_least_min_total() -> None:
-    assert MIN_TOTAL == 9
-    assert passes(make_score("a", 3, 3, 2)) is False
+    assert MIN_TOTAL == 8
+    assert passes(make_score("a", 3, 2, 2)) is False
+    assert passes(make_score("a", 3, 3, 2)) is True
     assert passes(make_score("a", 3, 3, 3)) is True
 
 

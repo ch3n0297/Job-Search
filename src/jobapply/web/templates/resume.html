@@ -63,9 +63,15 @@
 {% if extract_failed %}
 <div class="banner warn"><p>沒能自動抽出基本資料；請在下面自己填，再按「儲存公版履歷」</p></div>
 {% endif %}
+{% if completed %}
+<div class="banner warn">
+  <p>以下的值是補出來的，請確認對不對：</p>
+  <ul>{% for item in completed %}<li>{{ item }}</li>{% endfor %}</ul>
+</div>
+{% endif %}
 {% if dropped %}
 <div class="banner warn">
-  <p>以下的值在履歷原文找不到，沒有採用：</p>
+  <p>以下的值沒有採用（在履歷原文找不到，或不是完整的信箱、電話、網址）；需要的話請在下面自己填：</p>
   <ul>{% for item in dropped %}<li>{{ item }}</li>{% endfor %}</ul>
 </div>
 {% endif %}

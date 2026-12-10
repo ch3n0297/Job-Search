@@ -75,6 +75,13 @@ def _render_item(item: Item) -> list[str]:
     return [*heading, *lines, *bullets]
 
 
+def has_content(section: Section) -> bool:
+    """區段有非空的一般行，或有項目帶標題、非空一般行、bullet。"""
+    return any(section.lines) or any(
+        item.heading or any(item.lines) or item.bullets for item in section.items
+    )
+
+
 def targets(resume: Resume) -> dict[str, str]:
     result: dict[str, str] = {}
     for section in resume.sections:

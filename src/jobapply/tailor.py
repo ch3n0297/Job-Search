@@ -8,7 +8,7 @@ from pydantic import BaseModel, ConfigDict
 from jobapply import guard
 from jobapply.llm import LLM, LLMError
 from jobapply.models import Edit, Job, Resume
-from jobapply.resume_md import facts_text, parse, render, replace, targets
+from jobapply.resume_md import facts_text, has_content, parse, render, replace, targets
 
 _BULLET_MARKS = ("- ", "* ", "• ")
 _END_MARKER = re.compile(r"<\s*/\s*job_posting\s*>", re.IGNORECASE)
@@ -156,6 +156,20 @@ def _check_shape(edit: Edit) -> None:
         raise ValueError(f"修改 {edit.id} 是改寫，但新文字是空的")
 
 
+def _drop_emptied_sections(original: Resume, resume: Resume) -> tuple[Resume, Resume]:
+    """拿掉原本有內容、現在沒有內容的區段；回傳 (套用後的履歷, 預期的原始結構)。"""
+    emptied = {
+        before.id
+        for before, after in zip(original.sections, resume.sections, strict=True)
+        if has_content(before) and not has_content(after)
+    }
+
+    def without(r: Resume) -> Resume:
+        return r.model_copy(update={"sections": [s for s in r.sections if s.id not in emptied]})
+
+    return without(resume), without(original)
+
+
 def apply(resume_md: str, edits: list[Edit]) -> str:
     accepted = [edit for edit in edits if edit.status == "accepted"]
     for edit in accepted:
@@ -173,11 +187,12 @@ def apply(resume_md: str, edits: list[Edit]) -> str:
             resume = replace(resume, edit.target_id, edit.after.strip())
         else:
             resume = replace(resume, edit.target_id, None)
+    resume, expected = _drop_emptied_sections(original, resume)
     rendered = render(resume)
     reparsed = parse(rendered)
     # 隱藏之後 id 會重排，所以比序列不比 id
     if _sequence(reparsed) != _sequence(resume):
         raise StructureError("套用後節點序列和預期不符（多出、少掉或換了種類的行）")
-    if _outline(reparsed) != _outline(original):
+    if _outline(reparsed) != _outline(expected):
         raise StructureError("套用後姓名、聯絡資訊、區段或項目標題變了")
     return rendered

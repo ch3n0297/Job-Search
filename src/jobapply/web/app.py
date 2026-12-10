@@ -275,6 +275,13 @@ def _page_number(text: str) -> int:
         return 1
 
 
+def _in_input(completed: str, profile: Profile) -> bool:
+    """「欄位：原文 → 存下的值」這一筆，欄位的輸入框現在是不是正好就是存下的值。"""
+    field, _, rest = completed.partition("：")
+    stored = rest.rpartition(" → ")[2]
+    return getattr(profile, field, None) == stored
+
+
 def _safe_next(target: str) -> str:
     """只接受本站內的路徑，避免被拿來轉到別的網站。"""
     return target if target.startswith("/") and not target.startswith("//") else "/"
@@ -400,23 +407,29 @@ def create_app(
         imported: resume_import.ImportResult | None = None,
         import_id: str | None = None,
         profile: Profile | None = None,
-        dropped: list[str] | None = None,
         notice: str | None = None,
         error: str | None = None,
         status: int = 200,
     ) -> Response:
-        """有 import_id 是匯入頁：基本資料與 Markdown 在同一個表單，輪廓只顯示這次匯入的。"""
+        """有 import_id 是匯入頁：基本資料與 Markdown 在同一個表單，輪廓只顯示這次匯入的。
+
+        沒有採用與補出來的值都跟著這次匯入的暫存走；補出來的值只在輸入框還是那個值時才顯示。
+        """
         pending = store.get_pending() if import_id else None
         mine = pending if pending and pending.import_id == import_id else None
+        shown = profile or store.get_profile()
         context = {
             "error": error,
             "notice": notice,
             "markdown": store.get_resume() or "" if markdown is None else markdown,
             "imported": imported,
             "import_id": import_id,
-            "profile": profile or store.get_profile(),
+            "profile": shown,
             "outline": (mine.outline if mine else None) if import_id else store.get_outline(),
-            "dropped": dropped or [],
+            "dropped": mine.dropped if mine else [],
+            "completed": [
+                item for item in (mine.completed if mine else []) if _in_input(item, shown)
+            ],
             "extract_failed": mine is not None and mine.outline is None,
             "has_resume": store.get_resume() is not None,
             "source_name": (
@@ -608,6 +621,8 @@ def create_app(
                 outline=extracted.outline if extracted else None,
                 source_pdf=str(path),
                 source_name=file.filename or "resume.pdf",
+                dropped=extracted.dropped if extracted else [],
+                completed=extracted.completed if extracted else [],
             )
         )
         found = extracted.profile if extracted else Profile()
@@ -617,7 +632,6 @@ def create_app(
             imported=result,
             import_id=import_id,
             profile=outline.merge_profile(store.get_profile(), found),
-            dropped=extracted.dropped if extracted else [],
         )
 
     @app.get("/resume/source.pdf")

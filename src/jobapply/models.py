@@ -48,6 +48,7 @@ class Extracted(BaseModel):
     profile: Profile
     outline: ResumeOutline
     dropped: list[str] = []  # 被丟掉的值，寫成「欄位：值」
+    completed: list[str] = []  # 補出來的值，寫成「欄位：原文 → 存下的值」
 
 
 class Pending(BaseModel):
@@ -57,6 +58,8 @@ class Pending(BaseModel):
     outline: ResumeOutline | None = None  # None 表示這次抽取失敗
     source_pdf: str
     source_name: str
+    dropped: list[str] = []  # 這次匯入沒有採用的值，重畫匯入頁時要再顯示
+    completed: list[str] = []  # 這次匯入補出來的值，寫成「欄位：原文 → 存下的值」
 
 
 class Job(BaseModel):

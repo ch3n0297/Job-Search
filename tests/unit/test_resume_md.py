@@ -1,6 +1,6 @@
 import pytest
 
-from jobapply.resume_md import facts_text, parse, plain_text, render, replace, targets
+from jobapply.resume_md import facts_text, has_content, parse, plain_text, render, replace, targets
 
 SAMPLE = """# Jane Doe
 
@@ -203,6 +203,29 @@ def test_contact_style_lines_before_first_section() -> None:
     assert resume.name == ""
     assert resume.contact == ["no name line", "- dash"]
     assert parse(render(resume)) == resume
+
+
+@pytest.mark.parametrize(
+    ("md", "expected"),
+    [
+        ("# A\n\n## S\n", False),
+        ("# A\n\n## S\n\nline\n", True),
+        ("# A\n\n## S\n\n### Heading\n", True),
+        ("# A\n\n## S\n\n- bullet\n", True),
+        ("# A\n\n## S\n\n- b\n\nlater line\n", True),
+    ],
+    ids=["empty", "line", "item-heading", "bullet", "item-line"],
+)
+def test_has_content(md: str, expected: bool) -> None:
+    assert has_content(parse(md).sections[0]) is expected
+
+
+def test_has_content_ignores_placeholder_blank_lines() -> None:
+    hidden = replace(parse("# A\n\n## S\n\none\n\ntwo\n"), "s1.l1", None)
+    assert has_content(hidden.sections[0])
+    hidden = replace(hidden, "s1.l2", None)
+    assert hidden.sections[0].lines == ["", ""]
+    assert not has_content(hidden.sections[0])
 
 
 def test_empty_heading_item_renders_without_marker() -> None:

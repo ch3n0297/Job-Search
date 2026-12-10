@@ -12,8 +12,9 @@ from jobapply.models import Job, MatchScore, ResumeOutline
 SHORTLIST_LIMIT = 30
 BATCH_SIZE = 10
 MIN_EACH = 2  # 任何一項低於這個就不過
-MIN_TOTAL = 9  # 三項相加低於這個就不過
-# ★ 這兩個門檻沒有量測數據，先取保守值；有真實履歷與職缺的打分結果再調。
+MIN_TOTAL = 8  # 三項相加低於這個就不過
+# 依據：2026-12-10 用一份真實履歷跑兩輪，總分 9 只過 2 則；
+# 總分 8 被擋的 6 則裡有相關的職缺，使用者決定降到 8。
 
 _TITLE_WEIGHT = 3  # 職稱裡命中一次，抵內文命中幾次
 _DESCRIPTION_LIMIT = 2500

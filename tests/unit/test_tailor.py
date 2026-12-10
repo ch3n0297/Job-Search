@@ -510,11 +510,83 @@ def test_apply_one_rewrite_and_two_hides_in_one_call_is_fine():
     assert "Mentored" not in result
 
 
-def test_apply_hiding_the_only_line_of_a_section_is_fine():
+def test_apply_hiding_the_only_line_of_a_section_drops_the_section_title():
     result = apply(RESUME, [accepted_edit("s1.l1", "", op="hide")])
 
-    assert "## Summary" in result
+    assert "## Summary" not in result
     assert "Full-stack" not in result
+    assert [s.title for s in parse(result).sections] == ["Experience", "Technical Skills"]
+
+
+def test_propose_does_not_flag_hide_that_empties_a_one_line_section():
+    edits = propose(RESUME, JOB, fake_proposal(hide("s1.l1")))
+
+    assert edits[0].violations == []
+
+
+# --- 區段被清空 ---
+
+GAP = "# N\n\nn@example.com\n\n## A\n\nA1\n\n## Gap\n\nG1\n\nG2\n\n## Z\n\nZ1\n"
+
+
+def hide_in(markdown, target_id, edit_id="e1"):
+    before = targets(parse(markdown))[target_id]
+    return Edit(
+        id=edit_id, op="hide", target_id=target_id, before=before, after="", status="accepted"
+    )
+
+
+def test_apply_two_hides_that_empty_a_section_drop_its_title_and_keep_neighbours():
+    result = apply(GAP, [hide_in(GAP, "s2.l1"), hide_in(GAP, "s2.l2", "e2")])
+
+    assert "## Gap" not in result
+    assert "G1" not in result
+    assert "G2" not in result
+    assert result == "# N\n\nn@example.com\n\n## A\n\nA1\n\n## Z\n\nZ1\n"
+    assert [s.title for s in parse(result).sections] == ["A", "Z"]
+
+
+def test_apply_hiding_one_of_two_lines_keeps_the_section_title():
+    result = apply(GAP, [hide_in(GAP, "s2.l1")])
+
+    assert "## Gap" in result
+    assert "G2" in result
+    assert "G1" not in result
+
+
+def test_apply_keeps_section_and_item_heading_when_all_bullets_are_hidden():
+    md = "# N\n\nn@example.com\n\n## Work\n\n### Acme | 2024\n\n- b1\n- b2\n\n## Z\n\nZ1\n"
+
+    result = apply(md, [hide_in(md, "s1.i1.b1"), hide_in(md, "s1.i1.b2", "e2")])
+
+    assert "## Work" in result
+    assert "### Acme | 2024" in result
+    assert "b1" not in result
+    assert "b2" not in result
+
+
+def test_apply_leaves_an_originally_empty_section_alone():
+    md = "# N\n\nn@example.com\n\n## A\n\nA1\n\n## Empty\n\n## Z\n\nZ1\n"
+
+    assert apply(md, []) == render(parse(md))
+    assert "## Empty" in apply(md, [hide_in(md, "s3.l1")])
+
+
+def test_apply_still_checks_structure_of_other_parts_when_a_section_is_emptied(guard_off):
+    clear_summary = accepted_edit("s1.l1", "", op="hide")
+    add_section = accepted_edit(B1, SPLIT_SECTION, edit_id="e2")
+
+    with pytest.raises(StructureError):
+        apply(RESUME, [clear_summary, add_section])
+
+
+def test_apply_heading_check_still_works_next_to_an_emptied_section(monkeypatch, guard_off):
+    monkeypatch.setattr(tailor, "_sequence", lambda resume: [])
+    clear_summary = accepted_edit("s1.l1", "", op="hide")
+    add_section = accepted_edit(B1, SPLIT_SECTION, edit_id="e2")
+
+    with pytest.raises(StructureError, match="標題"):
+        apply(RESUME, [clear_summary, add_section])
 
 
 def test_apply_hiding_a_bullet_between_two_lines_is_fine():

@@ -90,7 +90,7 @@ def go(store: Store, fetcher, screener: FakeLLM, **overrides) -> tuple[RunState,
     return run_once(store, **options), seen
 
 
-# 分數（技能, 資歷, 領域）：前面的總分高。通過的條件是每項至少 2 而且總分至少 9。
+# 分數（技能, 資歷, 領域）：前面的總分高。通過的條件是每項至少 2 而且總分至少 8。
 PASSING = [(5, 5, 5), (5, 5, 4), (5, 5, 3), (5, 5, 2), (5, 4, 2), (5, 3, 2), (5, 2, 2), (4, 3, 2)]
 BLOCKED = (5, 5, 1)
 

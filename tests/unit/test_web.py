@@ -1300,14 +1300,138 @@ def test_import_lists_values_that_are_not_in_the_resume(
 
     page = import_pdf(client).text
 
-    assert "以下的值在履歷原文找不到，沒有採用" in page
+    assert (
+        "以下的值沒有採用（在履歷原文找不到，或不是完整的信箱、電話、網址）；需要的話請在下面自己填："
+        in page
+    )
     assert "email：evil@x.com" in page
     assert "skills：Rust" in page
+    assert "以下的值是補出來的" not in page  # 沒有補任何值就不顯示那個橫幅
     confirm(client, page)
     assert store.get_profile() == Profile(first_name="Jane")
     outline = store.get_outline()
     assert outline is not None and outline.skills == ["Python"]
     assert "沒有採用" not in client.get("/resume").text
+
+
+def test_import_shows_a_github_url_completed_from_a_bare_handle_for_confirmation(
+    store: Store, tmp_path: Path, rec: Recorder, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    llm = facts_llm(first_name="Jane", github="j4ne0297")
+    client = make_client(store, tmp_path, rec, llm=llm)
+    patch_pdf(monkeypatch, "Jane Doe\njane@example.com | j4ne0297\nPython")
+
+    page = import_pdf(client).text
+
+    assert "以下的值是補出來的，請確認對不對：" in unescape(page)
+    assert "github：j4ne0297 → https://github.com/j4ne0297" in unescape(page)
+    assert form_values(page)["github"] == "https://github.com/j4ne0297"
+    confirm(client, page)
+    assert store.get_profile().github == "https://github.com/j4ne0297"
+    assert "以下的值是補出來的" not in client.get("/resume").text
+
+
+COMPLETED_LINE = "github：j4ne0297 → https://github.com/j4ne0297"
+COMPLETED_BANNER = "以下的值是補出來的，請確認對不對："
+GITHUB_RESUME = "Jane Doe\njane@example.com | j4ne0297\nPython"
+
+
+def github_client(
+    store: Store,
+    tmp_path: Path,
+    rec: Recorder,
+    monkeypatch: pytest.MonkeyPatch,
+    **overrides: object,
+) -> TestClient:
+    llm = facts_llm(first_name="Jane", github="j4ne0297", **overrides)
+    patch_pdf(monkeypatch, GITHUB_RESUME)
+    return make_client(store, tmp_path, rec, llm=llm)
+
+
+def test_rejected_save_redraws_the_completed_notice_while_the_input_is_still_the_completed_value(
+    store: Store, tmp_path: Path, rec: Recorder, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = github_client(store, tmp_path, rec, monkeypatch)
+    page = import_pdf(client).text
+
+    rejected = confirm(client, page, markdown="沒有姓名的內容")
+
+    assert rejected.status_code == 400
+    assert COMPLETED_BANNER in unescape(rejected.text)
+    assert COMPLETED_LINE in unescape(rejected.text)
+    assert form_values(rejected.text)["github"] == "https://github.com/j4ne0297"
+
+
+def test_the_last_page_before_saving_still_has_the_completed_notice(
+    store: Store, tmp_path: Path, rec: Recorder, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = github_client(store, tmp_path, rec, monkeypatch)
+    first = confirm(client, import_pdf(client).text, markdown="沒有姓名的內容")
+    second = confirm(client, first.text, markdown="還是沒有姓名")
+
+    assert second.status_code == 400
+    assert COMPLETED_LINE in unescape(second.text)
+
+    saved = confirm(client, second.text)
+    assert store.get_profile().github == "https://github.com/j4ne0297"
+    assert COMPLETED_BANNER not in unescape(saved.text)
+
+
+def test_completed_notice_is_not_shown_when_the_input_holds_the_saved_github(
+    store: Store, tmp_path: Path, rec: Recorder, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store.save_profile(Profile(github="https://github.com/old-me"))
+    client = github_client(store, tmp_path, rec, monkeypatch)
+
+    page = import_pdf(client).text
+
+    assert form_values(page)["github"] == "https://github.com/old-me"
+    assert COMPLETED_BANNER not in unescape(page)
+    assert COMPLETED_LINE not in unescape(page)
+
+
+def test_rejected_save_with_a_changed_github_does_not_show_the_completed_notice(
+    store: Store, tmp_path: Path, rec: Recorder, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = github_client(store, tmp_path, rec, monkeypatch)
+    page = import_pdf(client).text
+
+    rejected = confirm(
+        client, page, markdown="沒有姓名的內容", github="https://github.com/someone-else"
+    )
+
+    assert form_values(rejected.text)["github"] == "https://github.com/someone-else"
+    assert COMPLETED_BANNER not in unescape(rejected.text)
+    assert COMPLETED_LINE not in unescape(rejected.text)
+
+
+def test_rejected_save_keeps_the_dropped_list(
+    store: Store, tmp_path: Path, rec: Recorder, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    llm = facts_llm(first_name="Jane", email="evil@x.com", skills=["Python", "Rust"])
+    client = make_client(store, tmp_path, rec, llm=llm)
+    patch_pdf(monkeypatch, "Jane Doe\nPython")
+    page = import_pdf(client).text
+
+    rejected = confirm(client, page, markdown="沒有姓名的內容")
+
+    assert "以下的值沒有採用" in rejected.text
+    assert "email：evil@x.com" in rejected.text
+    assert "skills：Rust" in rejected.text
+
+
+def test_notices_of_an_earlier_import_do_not_show_on_the_redraw_of_a_stale_import_id(
+    store: Store, tmp_path: Path, rec: Recorder, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = github_client(store, tmp_path, rec, monkeypatch, email="evil@x.com")
+    page_a = import_pdf(client).text
+    import_pdf(client)  # 第二次匯入換掉暫存
+
+    rejected = confirm(client, page_a, markdown="沒有姓名的內容")
+
+    assert COMPLETED_BANNER not in unescape(rejected.text)
+    assert "以下的值沒有採用" not in rejected.text
+    assert COMPLETED_BANNER not in unescape(client.get("/resume").text)
 
 
 def test_import_survives_a_failed_extraction(

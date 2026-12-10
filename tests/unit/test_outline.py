@@ -95,6 +95,16 @@ def test_model_gets_the_resume_text_and_its_schema() -> None:
     assert "target_roles" in system
 
 
+def test_prompt_says_a_bare_github_username_is_returned_as_written() -> None:
+    llm = FakeLLM({ResumeFacts: lambda system, user: facts()})
+
+    extract(TEXT, llm)
+
+    system = " ".join(llm.calls[0][0].split())  # 提示詞斷行的位置不是行為
+    assert "username" in system
+    assert "do not turn it into a URL" in system
+
+
 def test_model_failure_is_not_swallowed_here() -> None:
     with pytest.raises(LLMError):
         extract(TEXT, FakeLLM())
@@ -771,8 +781,17 @@ EXHAUSTIVE = [
     pytest.param("**jane@example.com**", ["jane@example.com"], id="bold"),
     pytest.param("mailto:jane@example.com", ["jane@example.com"], id="mailto"),
     pytest.param("GitHub:github.com/jane", ["github.com/jane"], id="label-colon"),
-    pytest.param("See https://jane.dev.", ["https://jane.dev"], id="sentence-end"),
-    pytest.param("Tel (415) 555-0100.", ["(415) 555-0100"], id="phone-sentence-end"),
+    # 獨立的英文詞（切段、剝外層後整段是字母與數字）也是 github 帳號候選，存成 https://github.com/<詞>
+    pytest.param(
+        "See https://jane.dev.",
+        ["https://jane.dev", "https://github.com/See"],
+        id="sentence-end",
+    ),
+    pytest.param(
+        "Tel (415) 555-0100.",
+        ["(415) 555-0100", "https://github.com/Tel"],
+        id="phone-sentence-end",
+    ),
     # 第 7 次派工：全形字元先正規化再切段，電話不從信箱或網址裡取
     pytest.param("jane．doe@example.com", ["jane.doe@example.com"], id="fullwidth-dot-email"),
     pytest.param("github.com／jane", ["github.com/jane"], id="fullwidth-slash-url"),
@@ -786,10 +805,33 @@ EXHAUSTIVE = [
         ["https://maps.google.com/?q=25.0330,121.5654", None],
         id="coordinates-in-url",
     ),
-    pytest.param("Tel +1 415 555\n0100", ["+1 415 555 0100"], id="tel-plus-line-break"),
-    pytest.param("Tel. +1 415 555 0100", ["+1 415 555 0100"], id="tel-dot-space-plus"),
+    pytest.param(
+        "Tel +1 415 555\n0100",
+        ["+1 415 555 0100", "https://github.com/Tel"],
+        id="tel-plus-line-break",
+    ),
+    pytest.param(
+        "Tel. +1 415 555 0100",
+        ["+1 415 555 0100", "https://github.com/Tel"],
+        id="tel-dot-space-plus",
+    ),
     pytest.param("信箱：jane@example.com", ["jane@example.com"], id="fullwidth-colon-email"),
     pytest.param("網站：jane.dev，歡迎來信", ["jane.dev"], id="cjk-label-and-comma"),
+    # github 帳號：只有整段符合 [A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])? 而且有字母的才算
+    pytest.param(
+        "+886 912345678 | jane@example.com | j4ne0297",
+        ["+886 912345678", "jane@example.com", "https://github.com/j4ne0297"],
+        id="handle-on-the-contact-line",
+    ),
+    pytest.param("@jane-doe", ["https://github.com/jane-doe"], id="handle-with-at-sign"),
+    pytest.param("@@jane", [], id="double-at-sign-is-not-a-handle"),
+    pytest.param("12345", [], id="digits-only-is-not-a-handle"),
+    pytest.param("jane_doe", [], id="underscore-is-not-a-handle"),
+    pytest.param("jane.doe", ["jane.doe"], id="dot-is-a-website-not-a-handle"),
+    pytest.param("a" * 39, ["https://github.com/" + "a" * 39], id="39-chars-is-a-handle"),
+    pytest.param("a" * 40, [], id="40-chars-is-not-a-handle"),
+    pytest.param("-jane", [], id="leading-hyphen-is-not-a-handle"),
+    pytest.param("jane-", [], id="trailing-hyphen-is-not-a-handle"),
 ]
 
 
@@ -853,3 +895,138 @@ def test_every_curly_quote_in_the_table_is_treated_as_an_apostrophe(quote: int) 
     text = f"O{chr(quote)}Brien"
 
     assert run(text, last_name="O'Brien").profile.last_name == "O'Brien"
+
+
+# github 帳號：履歷上只寫帳號時，補成 https://github.com/<帳號>，並記進 completed
+
+HANDLE_RESUME = "Jane Doe\njane@example.com | (415) 555-0100 | j4ne0297\n"
+HANDLE_URL = "https://github.com/j4ne0297"
+
+
+def test_a_bare_handle_in_the_resume_is_completed_to_a_github_url_and_reported() -> None:
+    result = run(HANDLE_RESUME, github="j4ne0297")
+
+    assert result.profile.github == HANDLE_URL
+    assert result.completed == [f"github：j4ne0297 → {HANDLE_URL}"]
+    assert result.dropped == []
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "@j4ne0297",
+        " j4ne0297 ",
+        "J4NE0297",
+        "github.com/j4ne0297",
+        "https://github.com/j4ne0297",
+        "http://www.github.com/j4ne0297/",
+        "https://github.com/j4ne0297/",
+    ],
+)
+def test_the_models_way_of_writing_the_handle_only_selects_the_candidate(value: str) -> None:
+    result = run(HANDLE_RESUME, github=value)
+
+    assert result.profile.github == HANDLE_URL  # 存的是履歷上的大小寫
+    assert result.completed == [f"github：j4ne0297 → {HANDLE_URL}"]  # 「原文」是履歷上的那一段
+
+
+def test_the_handle_keeps_the_case_the_resume_wrote() -> None:
+    result = run("J4Ne0297", github="j4ne0297")
+
+    assert result.profile.github == "https://github.com/J4Ne0297"
+    assert result.completed == ["github：J4Ne0297 → https://github.com/J4Ne0297"]
+
+
+def test_a_handle_with_an_at_sign_in_the_resume_is_a_candidate_without_the_at_sign() -> None:
+    assert run("@jane-doe", github="jane-doe").profile.github == "https://github.com/jane-doe"
+    result = run("@jane-doe", github="@jane-doe")
+
+    assert result.profile.github == "https://github.com/jane-doe"
+    assert result.completed == ["github：jane-doe → https://github.com/jane-doe"]  # 不含 @
+
+
+@pytest.mark.parametrize(
+    ("text", "value"),
+    [
+        pytest.param("jane@example.com", "jane", id="local-part-of-an-email"),
+        pytest.param("example.com/jane", "jane", id="path-segment-of-a-url"),
+        pytest.param("janedoe", "jane", id="front-half-of-a-word"),
+        pytest.param("janedoe", "doe", id="back-half-of-a-word"),
+        pytest.param("j4ne0297", "j4ne", id="front-half-of-a-handle"),
+        pytest.param("j4ne0297", "@j4ne", id="front-half-with-an-at-sign"),
+        pytest.param("jane_doe", "jane_doe", id="underscore"),
+        pytest.param("jane.doe", "jane", id="dot"),
+        pytest.param("12345", "12345", id="digits-only"),
+        pytest.param("-jane", "-jane", id="leading-hyphen"),
+        pytest.param("a" * 40, "a" * 40, id="40-chars"),
+    ],
+)
+def test_a_value_that_is_not_a_whole_handle_in_the_resume_gives_no_github(
+    text: str, value: str
+) -> None:
+    result = run(text, github=value)
+
+    assert result.profile.github == ""
+    assert result.completed == []
+
+
+@pytest.mark.parametrize(
+    ("text", "value"),
+    [
+        pytest.param("@@j4ne0297", "@@j4ne0297", id="double-at-sign"),
+        pytest.param("j4ne0297", "gitlab.com/j4ne0297", id="gitlab"),
+        pytest.param("j4ne0297", "gist.github.com/j4ne0297", id="gist-subdomain"),
+    ],
+)
+def test_a_value_that_only_looks_like_a_github_handle_gives_no_github(
+    text: str, value: str
+) -> None:
+    result = run(text, github=value)
+
+    assert result.profile.github == ""
+    assert result.completed == []
+
+
+def test_the_handle_rule_only_applies_to_github() -> None:
+    result = run(
+        HANDLE_RESUME,
+        email="j4ne0297",
+        phone="j4ne0297",
+        linkedin="j4ne0297",
+        website="j4ne0297",
+    )
+
+    assert result.profile == Profile()
+    assert result.completed == []
+    assert result.dropped == [
+        "email：j4ne0297",
+        "phone：j4ne0297",
+        "linkedin：j4ne0297",
+        "website：j4ne0297",
+    ]
+
+
+def test_the_same_handle_in_linkedin_and_website_stays_empty_and_is_reported() -> None:
+    result = run(HANDLE_RESUME, linkedin="j4ne0297", website="j4ne0297")
+
+    assert (result.profile.linkedin, result.profile.website) == ("", "")
+    assert result.dropped == ["linkedin：j4ne0297", "website：j4ne0297"]
+    assert result.completed == []
+
+
+def test_a_github_url_in_the_resume_wins_over_a_handle_and_nothing_is_completed() -> None:
+    text = "github.com/jane @jane"
+
+    for value in ("github.com/jane", "https://github.com/jane"):
+        result = run(text, github=value)
+
+        assert result.profile.github == "github.com/jane"
+        assert result.completed == []
+
+
+def test_an_empty_github_value_completes_nothing() -> None:
+    result = run(HANDLE_RESUME, github="  ")
+
+    assert result.profile.github == ""
+    assert result.completed == []
+    assert result.dropped == []

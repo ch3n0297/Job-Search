@@ -22,6 +22,9 @@ You read the text of a resume and extract the person's contact details and a sho
 
 Contact details (first_name, last_name, email, phone, linkedin, github, website, location):
 - Copy them exactly as they appear in the resume text. Never guess, complete or invent one.
+- github: a resume often shows only the GitHub username, with no URL and no label, next to the
+  email and phone in the contact line. Return that username exactly as written; do not turn it
+  into a URL.
 - If a detail is not in the resume, return an empty string for it.
 - Use the candidate's own details, not those of references or other people.
 
@@ -56,6 +59,9 @@ _YEAR = re.compile(r"(?:19|20)[0-9]{2}")
 _URL = re.compile(
     r"(?:https?://)?(?:[A-Za-z0-9\-]+\.)+[A-Za-z]{2,}(?::[0-9]+)?(?:/\S*)?", re.IGNORECASE
 )
+_HANDLE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?")  # GitHub 帳號的格式
+_GITHUB_PREFIX = re.compile(r"(?:https?://)?(?:www\.)?github\.com/", re.IGNORECASE)
+_GITHUB = "https://github.com/"
 _LABEL = re.compile(r"[A-Za-z-]+:(?!//)")  # mailto:、E-mail:、GitHub:；https:// 不是標籤
 _END_PUNCT = ".,;:!?"
 _OUTER = (
@@ -253,6 +259,12 @@ class _Resume:
         self.emails = list(dict.fromkeys(seg for seg in segments if _EMAIL.fullmatch(seg)))
         self.phones = _phone_candidates(text)
         self.urls = list(dict.fromkeys(seg for seg in segments if _URL.fullmatch(seg)))
+        bare = (seg.removeprefix("@") for seg in segments)
+        self.handles = list(
+            dict.fromkeys(
+                seg for seg in bare if _HANDLE.fullmatch(seg) and re.search(r"[A-Za-z]", seg)
+            )
+        )
 
     def email(self, value: str) -> str | None:
         wanted = _flat(value).lower()
@@ -280,6 +292,15 @@ class _Resume:
                 return candidate
         return None
 
+    def handle(self, value: str) -> str | None:
+        """模型的值去掉開頭的 @（或 github.com/ 前綴與結尾的 /）後，選相等的帳號候選。"""
+        wanted = _flat(value)
+        if wanted.startswith("@"):
+            wanted = wanted[1:]
+        elif prefix := _GITHUB_PREFIX.match(wanted):
+            wanted = wanted[prefix.end() :].removesuffix("/")
+        return next((own for own in self.handles if own.lower() == wanted.lower()), None)
+
     def span(self, value: str) -> str | None:
         """value 在原文裡連續出現的那一段（不分大小寫）。
 
@@ -305,6 +326,20 @@ class _Filter:
 
     def __init__(self) -> None:
         self.dropped: list[str] = []
+        self.completed: list[str] = []
+
+    def github(self, source: _Resume) -> Pick:
+        """網址候選優先；沒有才用帳號候選補成網址，並記下補了什麼。"""
+
+        def pick(value: str) -> str | None:
+            if url := source.url("github", value):
+                return url
+            if handle := source.handle(value):
+                self.completed.append(f"github：{handle} → {_GITHUB}{handle}")
+                return _GITHUB + handle
+            return None
+
+        return pick
 
     def value(self, field: str, raw: str, pick: Pick | None = None, limit: int = _LIMIT) -> str:
         value = raw.strip()
@@ -331,7 +366,7 @@ def extract(resume_text: str, llm: LLM) -> Extracted:
         "email": source.email,
         "phone": source.phone,
         "linkedin": partial(source.url, "linkedin"),
-        "github": partial(source.url, "github"),
+        "github": keep.github(source),
         "website": partial(source.url, "website"),
         "location": source.span,
     }
@@ -347,7 +382,9 @@ def extract(resume_text: str, llm: LLM) -> Extracted:
         target_roles=keep.items("target_roles", facts.target_roles),
         summary=keep.value("summary", facts.summary, limit=_SUMMARY_LIMIT),
     )
-    return Extracted(profile=profile, outline=outline, dropped=keep.dropped)
+    return Extracted(
+        profile=profile, outline=outline, dropped=keep.dropped, completed=keep.completed
+    )
 
 
 def merge_profile(saved: Profile, found: Profile) -> Profile:

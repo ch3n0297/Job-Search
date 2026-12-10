@@ -5,6 +5,7 @@
 
 import json
 import re
+import threading
 import uuid
 from collections.abc import Callable
 from datetime import datetime
@@ -24,11 +25,12 @@ from pypdf.errors import PyPdfError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from jobapply import fill as fill_mod
-from jobapply import guard, jobs, render, resume_import, tailor
+from jobapply import guard, jobs, match, outline, pipeline, render, resume_import, tailor
 from jobapply.boards import DEFAULT_BOARDS, parse_boards
 from jobapply.fill import FillReport, Profile
 from jobapply.llm import LLM, LLMError
-from jobapply.models import Application, Edit, Job
+from jobapply.models import Application, Edit, Job, Pending, RunState
+from jobapply.pipeline import Fetcher
 from jobapply.resume_md import facts_text, parse
 from jobapply.store import Store
 
@@ -36,6 +38,14 @@ _HERE = Path(__file__).parent
 _PAGE_SIZE = 20
 _SPONSORSHIPS = ("yes", "no", "unknown")
 _FETCH_KEYS = ("boards", "california", "remote", "sponsorship", "keyword")
+_RUN_KEYS = ("boards", "california", "remote", "sponsorship")
+_FETCH_DEFAULTS: dict[str, Any] = {
+    "boards": "\n".join(f"{source}:{board}" for source, board in DEFAULT_BOARDS),
+    "california": True,
+    "remote": True,
+    "sponsorship": True,
+    "keyword": "",
+}
 _STATUSES = ("pending", "accepted", "rejected")
 _PROGRESS = {
     "draft": "草稿",
@@ -49,9 +59,9 @@ _STEP_LABELS = ["公版履歷", "職缺", "確認修改", "產生 PDF", "填申�
 _NEED_RESUME = "請先在步驟一存好公版履歷"
 _HARD_VIOLATION = "這條修改加進了你履歷裡沒有的內容，不能接受"
 
-Fetcher = Callable[[str, str], list[Job]]
 PdfRenderer = Callable[[str, Path], Path]
 Filler = Callable[[str, Profile, str | None], FillReport]
+Spawn = Callable[[Callable[[], None]], None]
 
 
 class UserError(Exception):
@@ -74,6 +84,15 @@ def wait_until_closed(page: Any) -> None:
 
 def default_filler(url: str, profile: Profile, pdf_path: str | None) -> FillReport:
     return fill_mod.fill(url, profile, pdf_path, headless=False, on_ready=wait_until_closed)
+
+
+def spawn_thread(task: Callable[[], None]) -> None:
+    """一輪要跑幾十秒，開一條 daemon 執行緒去跑，請求馬上回應。"""
+    threading.Thread(target=task, daemon=True).start()
+
+
+def _now() -> str:
+    return datetime.now().isoformat(timespec="seconds")
 
 
 def _describe(exc: Exception) -> tuple[str, int]:
@@ -269,8 +288,18 @@ def create_app(
     fetcher: Fetcher = jobs.fetch,
     pdf_renderer: PdfRenderer = render.to_pdf,
     filler: Filler | None = None,
+    screen_llm: LLM | None = None,
+    spawn: Spawn = spawn_thread,
 ) -> FastAPI:
     run_filler = filler or default_filler
+    screener = screen_llm or llm
+    run_lock = threading.Lock()
+    interrupted = pipeline.load_state(store)
+    if interrupted.status == "running":  # 上次程式被關掉，這一輪不會再有人收尾
+        failed = interrupted.model_copy(
+            update={"status": "failed", "error": "上次執行被中斷，請再按一次"}
+        )
+        pipeline.save_state(store, failed)
     app = FastAPI(title="履歷小幫手")
     app.mount("/static", StaticFiles(directory=_HERE / "static"), name="static")
     templates = Jinja2Templates(directory=_HERE / "templates")
@@ -317,6 +346,8 @@ def create_app(
             if item.submitted_at:
                 progress = f"{progress}（{item.submitted_at[:10]}）"
             rows.append({"id": item.id, "title": title, "progress": progress})
+        run_status = pipeline.load_state(store).status
+        run_link = {"done": "看上一輪的結果", "running": "看這一輪的進度"}.get(run_status)
         if resume is None:
             step = {"label": "第一步：匯入公版履歷", "href": "/resume"}
         elif rows:
@@ -329,8 +360,30 @@ def create_app(
             "job_count": len(saved_jobs),
             "applications": rows,
             "next_step": step,
+            "can_run": resume is not None and store.get_outline() is not None,
+            "run_link": run_link,
         }
         return show(request, "home.html", 0, context, status)
+
+    def run_page(request: Request) -> Response:
+        state = pipeline.load_state(store)
+        by_id = {job.id: job for job in store.list_jobs()}
+        applications = {item.job_id: item.id for item in reversed(store.list_applications())}
+        rows = [
+            {
+                "job": by_id[score.job_id],
+                "score": score,
+                "application": applications.get(score.job_id),
+            }
+            for score in match.rank(store.list_matches())
+            if state.status == "done" and score.job_id in by_id
+        ]
+        context = {
+            "state": state,
+            "passed": [row for row in rows if row["score"].passed],
+            "blocked": [row for row in rows if not row["score"].passed],
+        }
+        return show(request, "run.html", 0, context)
 
     def source_pdf() -> Path | None:
         """記下的原始 PDF；沒有紀錄、檔案不見、或不在 uploads 底下都是 None。"""
@@ -345,15 +398,26 @@ def create_app(
         request: Request,
         markdown: str | None = None,
         imported: resume_import.ImportResult | None = None,
+        import_id: str | None = None,
+        profile: Profile | None = None,
+        dropped: list[str] | None = None,
         notice: str | None = None,
         error: str | None = None,
         status: int = 200,
     ) -> Response:
+        """有 import_id 是匯入頁：基本資料與 Markdown 在同一個表單，輪廓只顯示這次匯入的。"""
+        pending = store.get_pending() if import_id else None
+        mine = pending if pending and pending.import_id == import_id else None
         context = {
             "error": error,
             "notice": notice,
             "markdown": store.get_resume() or "" if markdown is None else markdown,
             "imported": imported,
+            "import_id": import_id,
+            "profile": profile or store.get_profile(),
+            "outline": (mine.outline if mine else None) if import_id else store.get_outline(),
+            "dropped": dropped or [],
+            "extract_failed": mine is not None and mine.outline is None,
             "has_resume": store.get_resume() is not None,
             "source_name": (
                 store.get_meta("resume_source_name") or "resume.pdf" if source_pdf() else None
@@ -378,12 +442,7 @@ def create_app(
         remote: bool = False,
         page: int = 1,
     ) -> Response:
-        defaults = {
-            "boards": "\n".join(f"{source}:{board}" for source, board in DEFAULT_BOARDS),
-            "california": True,
-            "remote": True,
-            "sponsorship": False,
-            "keyword": "",
+        defaults = _FETCH_DEFAULTS | {
             "company": "",
             "title": "",
             "url": "",
@@ -470,7 +529,14 @@ def create_app(
         path = (exc.back if isinstance(exc, UserError) else None) or request.url.path
         found = re.match(r"/applications/([^/]+)", path)
         if path.startswith("/resume"):
-            return resume_page(request, extra.get("markdown"), error=message, status=status)
+            return resume_page(
+                request,
+                extra.get("markdown"),
+                import_id=extra.get("import_id"),
+                profile=extra.get("profile"),
+                error=message,
+                status=status,
+            )
         if path.startswith("/jobs") or path == "/applications":
             return jobs_page(request, form=extra, error=message, status=status)
         item = store.get_application(found[1]) if found else None
@@ -519,6 +585,7 @@ def create_app(
 
     @app.post("/resume/import")
     def resume_import_pdf(request: Request, file: Annotated[UploadFile, File()]) -> Response:
+        store.clear_pending()  # 上一次匯入的暫存不能留到這一次（這次不管哪一步失敗都一樣）
         data = file.file.read()
         if not data.startswith(b"%PDF"):
             raise UserError("上傳的不是 PDF 檔案，請選一個 .pdf 檔。")
@@ -526,10 +593,32 @@ def create_app(
         uploads.mkdir(parents=True, exist_ok=True)
         path = uploads / f"{uuid.uuid4().hex[:12]}.pdf"
         path.write_bytes(data)
-        result = resume_import.to_markdown(resume_import.pdf_text(path), llm)
-        store.set_meta("resume_source_pdf", str(path))
-        store.set_meta("resume_source_name", file.filename or "resume.pdf")
-        return resume_page(request, markdown=result.markdown, imported=result)
+        text = resume_import.pdf_text(path)
+        result = resume_import.to_markdown(text, llm)
+        try:
+            extracted = outline.extract(text, llm)
+        except LLMError:  # 抽不出基本資料不影響匯入；頁面會提示自己填
+            extracted = None
+        # 輪廓與來源檔先暫存，按「儲存公版履歷」、而且表單帶的 import_id 對得上才生效；
+        # 抽取失敗也記下來，儲存時才知道要清掉舊輪廓
+        import_id = uuid.uuid4().hex
+        store.save_pending(
+            Pending(
+                import_id=import_id,
+                outline=extracted.outline if extracted else None,
+                source_pdf=str(path),
+                source_name=file.filename or "resume.pdf",
+            )
+        )
+        found = extracted.profile if extracted else Profile()
+        return resume_page(
+            request,
+            markdown=result.markdown,
+            imported=result,
+            import_id=import_id,
+            profile=outline.merge_profile(store.get_profile(), found),
+            dropped=extracted.dropped if extracted else [],
+        )
 
     @app.get("/resume/source.pdf")
     def resume_source() -> Response:
@@ -559,13 +648,54 @@ def create_app(
         )
 
     @app.post("/resume")
-    def resume_save(markdown: Annotated[str, Form()]) -> Response:
+    def resume_save(
+        markdown: Annotated[str, Form()],
+        import_id: Annotated[str, Form()] = "",
+        first_name: Annotated[str | None, Form()] = None,
+        last_name: Annotated[str | None, Form()] = None,
+        email: Annotated[str | None, Form()] = None,
+        phone: Annotated[str | None, Form()] = None,
+        linkedin: Annotated[str | None, Form()] = None,
+        github: Annotated[str | None, Form()] = None,
+        website: Annotated[str | None, Form()] = None,
+        location: Annotated[str | None, Form()] = None,
+    ) -> Response:
         markdown = markdown.replace("\r\n", "\n")
+        fields = {
+            "first_name": first_name,
+            "last_name": last_name,
+            "email": email,
+            "phone": phone,
+            "linkedin": linkedin,
+            "github": github,
+            "website": website,
+            "location": location,
+        }
+        # 匯入頁的表單才帶基本資料：人確認過的值，直接存；一般的履歷頁不帶，基本資料不動
+        confirmed = (
+            Profile(**{key: (value or "").strip() for key, value in fields.items()})
+            if any(value is not None for value in fields.values())
+            else None
+        )
         if not parse(markdown).name.strip():
             raise UserError(
-                "第一行要寫姓名（格式：# 你的姓名），公版履歷沒有存起來。", markdown=markdown
+                "第一行要寫姓名（格式：# 你的姓名），公版履歷沒有存起來。",
+                markdown=markdown,
+                import_id=import_id or None,
+                profile=confirmed,
             )
         store.save_resume(markdown)
+        if confirmed is not None:
+            store.save_profile(confirmed)
+        pending = store.get_pending()
+        if import_id and pending is not None and pending.import_id == import_id:
+            if pending.outline is None:
+                store.clear_outline()  # 抽取失敗：舊履歷的輪廓不能留在新履歷旁邊
+            else:
+                store.save_outline(pending.outline)
+            store.set_meta("resume_source_pdf", pending.source_pdf)
+            store.set_meta("resume_source_name", pending.source_name)
+            store.clear_pending()
         return redirect("/resume?saved=1")
 
     @app.get("/jobs")
@@ -652,6 +782,48 @@ def create_app(
             raise UserError(str(exc), **fields) from exc
         store.upsert_jobs([job])
         return redirect("/jobs")
+
+    def run_settings() -> dict[str, Any]:
+        chosen = load_last_fetch() or _FETCH_DEFAULTS
+        return {key: chosen[key] for key in _RUN_KEYS}
+
+    def run_in_background(settings: dict[str, Any]) -> None:
+        try:
+            pipeline.run_once(
+                store,
+                writer=llm,
+                screener=screener,
+                fetcher=fetcher,
+                settings=settings,
+                now=_now,
+                report=lambda state: None,  # 每個階段 run_once 已經存進 meta
+            )
+        except Exception as exc:  # 不管出什麼錯，狀態都不能停在 running
+            crashed = pipeline.load_state(store).model_copy(
+                update={
+                    "status": "failed",
+                    "error": f"執行中發生錯誤：{exc}",
+                    "finished_at": _now(),
+                }
+            )
+            pipeline.save_state(store, crashed)
+
+    @app.post("/run")
+    def run_start() -> Response:
+        if store.get_resume() is None or store.get_outline() is None:
+            raise UserError(pipeline.NEED_RESUME + "。", back="/resume")
+        with run_lock:  # 檢查與標記要一起做，兩個請求同時進來也只開一輪
+            if pipeline.load_state(store).status == "running":
+                return redirect("/run")
+            started = RunState(status="running", stage="準備中", started_at=_now())
+            pipeline.save_state(store, started)
+        settings = run_settings()
+        spawn(lambda: run_in_background(settings))
+        return redirect("/run")
+
+    @app.get("/run")
+    def run_view(request: Request) -> Response:
+        return run_page(request)
 
     @app.post("/applications")
     def application_create(job_id: Annotated[str, Form()]) -> Response:

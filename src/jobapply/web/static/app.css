@@ -112,3 +112,12 @@ th, td { text-align: left; padding: 8px; border-bottom: 1px solid var(--line); v
 .dropzone label { cursor: pointer; color: var(--primary); }
 .dropzone p { margin: 4px 0 0; min-height: 1.6em; }
 .small { font-size: 0.85rem; }
+
+.matches td { font-size: 0.9rem; }
+.matches form { margin: 0; }
+details { margin: 16px 0; }
+details > summary { cursor: pointer; font-weight: 700; padding: 4px 0; }
+
+.outline { display: grid; grid-template-columns: max-content 1fr; gap: 4px 16px; margin: 8px 0; }
+.outline dt { color: var(--muted); }
+.outline dd { margin: 0; }

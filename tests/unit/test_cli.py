@@ -33,12 +33,31 @@ def test_serve_uses_given_port_data_and_backend(
     served: dict, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     seen = []
-    monkeypatch.setattr(cli, "get_llm", lambda name: seen.append(name) or cli_fake_llm())
+    monkeypatch.setattr(
+        cli, "get_llm", lambda name, role="write": seen.append((name, role)) or cli_fake_llm()
+    )
     data = tmp_path / "mine"
     assert cli.main(["serve", "--port", "9000", "--data", str(data), "--llm", "cli"]) == 0
     assert served["kwargs"]["port"] == 9000
-    assert seen == ["cli"]
+    assert seen == [("cli", "write"), ("cli", "screen")]
     assert (data / "jobapply.db").is_file()
+
+
+def test_serve_gives_the_app_a_separate_screening_model(
+    served: dict, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    models = {"write": cli_fake_llm(), "screen": cli_fake_llm()}
+    monkeypatch.setattr(cli, "get_llm", lambda name, role="write": models[role])
+    given = {}
+
+    def spy(store, llm, data, **kwargs):
+        given.update(llm=llm, **kwargs)
+        return object()
+
+    monkeypatch.setattr(cli, "create_app", spy)
+    assert cli.main(["serve", "--data", str(tmp_path / "d"), "--llm", "fake"]) == 0
+    assert given["llm"] is models["write"]
+    assert given["screen_llm"] is models["screen"]
 
 
 def cli_fake_llm():
@@ -50,7 +69,7 @@ def cli_fake_llm():
 def test_serve_reports_missing_llm_without_traceback(
     served: dict, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
 ) -> None:
-    def broken(name: str):
+    def broken(name: str, role: str = "write"):
         raise LLMError("找不到可用的模型")
 
     monkeypatch.setattr(cli, "get_llm", broken)

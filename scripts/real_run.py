@@ -23,12 +23,13 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from typing import Literal
 
 import uvicorn
-from playwright.sync_api import Page, sync_playwright
+from playwright.sync_api import Locator, Page, sync_playwright
 from pypdf import PdfReader
 
-from jobapply import fill, jobs, render
+from jobapply import fill, jobs, pipeline, render
 from jobapply.boards import DEFAULT_BOARDS, parse_boards
 from jobapply.fill import FillReport, Profile
 from jobapply.llm import LLM, LLMError, demo_llm, get_llm
@@ -174,7 +175,6 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument("--out", type=Path, required=True, help="紀錄與截圖放這裡")
     parser.add_argument("--llm", default="auto", choices=["auto", "api", "cli", "fake"])
     parser.add_argument("--boards", help="看板清單，例如 ashby:replit,greenhouse:vercel")
-    parser.add_argument("--keyword", default="engineer", help="選職稱含這個詞的第一則職缺")
     parser.add_argument("--offline", action="store_true", help="全部用假的，不連網路")
     parser.add_argument("--headed", action="store_true", help="開有畫面的瀏覽器")
     args = parser.parse_args(argv)
@@ -192,7 +192,9 @@ def boards_from(args: argparse.Namespace) -> list[tuple[str, str]]:
 
 
 def offline_fetcher(source: str, board: str) -> list[Job]:
-    def job(title: str) -> Job:
+    """每個看板兩則技能相符的，兩則職稱帶 engineer 但內容不相干的（粗篩留下、打分擋掉）。"""
+
+    def job(title: str, description: str) -> Job:
         return Job(
             id=f"{source}:{board}:{title}",
             source="greenhouse",
@@ -200,10 +202,16 @@ def offline_fetcher(source: str, board: str) -> list[Job]:
             title=title,
             location="San Francisco, CA",
             url=f"https://example.com/{board}/{title}",
-            description="We build things with React and Python.",
+            description=description,
         )
 
-    return [job("Product Designer"), job("Backend Engineer")]
+    fits = "We build things with React and Python."
+    return [
+        job("Product Designer", fits),
+        job("Backend Engineer", fits),
+        job("Field Engineer", "Repair cooling equipment at customer sites."),
+        job("Support Engineer", "Answer phone calls from retail customers."),
+    ]
 
 
 def render_in_thread(markdown: str, path: Path) -> Path:
@@ -229,7 +237,7 @@ class Session:
         self.form: FakeForm | None = None
         self.reports: list[FillReport] = []
         self.app_id = ""
-        self.job_row = page.locator("tbody tr")  # 步驟二選中職缺後會換成那一列
+        self.store: Store | None = None
 
     def wait_outcome(self, ok_selector: str) -> None:
         """等成功的畫面或錯誤橫幅其中一個出現；錯誤橫幅就丟 StepError。"""
@@ -247,7 +255,7 @@ class Session:
         page.get_by_role("button", name="匯入 PDF").click()
         self.wait_outcome(".banner.warn")
         notes = [" ".join(p.split()) for p in page.locator(".banner.warn p").all_inner_texts()]
-        markdown = page.get_by_role("textbox").input_value()
+        markdown = page.locator("textarea[name=markdown]").input_value()
         added = [n for n in notes if n.startswith("整理後多出來的詞")]
         missing = [n for n in notes if n.startswith("整理後不見的詞")]
         lines = [
@@ -259,61 +267,64 @@ class Session:
         page.screenshot(path=self.out / "01-匯入履歷.png", full_page=True)
         if self.args.offline:
             # 示範用的假模型只會把整份文字放進 Summary，沒有條列可改；換成樣本 Markdown 才走得完
-            page.get_by_role("textbox").fill(OFFLINE_RESUME)
+            page.locator("textarea[name=markdown]").fill(OFFLINE_RESUME)
             lines.append("- 離線模式：假模型整理不出條列，校對時把編輯框換成樣本 Markdown。")
         page.get_by_role("button", name="儲存公版履歷").click()
         self.wait_outcome("text=已儲存公版履歷。")
         lines.append("- 操作：按「儲存公版履歷」，看到「已儲存公版履歷。」。")
         return lines
 
-    def step_jobs(self) -> list[str]:
+    def describe_rows(self, rows: Locator) -> list[str]:
+        """結果頁表格的每一列：公司、職稱、分數、理由、落差。"""
+        lines = []
+        for i in range(rows.count()):
+            company, title, _, scores, reason, gap, _ = rows.nth(i).locator("td").all_inner_texts()
+            fields = [company, title, scores, reason, gap]
+            lines.append(f"  - {' ／ '.join(' '.join(field.split()) for field in fields)}")
+        return lines
+
+    def step_run(self) -> list[str]:
         page = self.page
-        boards = boards_from(self.args)
-        keyword = self.args.keyword
+        assert self.store is not None
+        boards = ", ".join(f"{s}:{b}" for s, b in boards_from(self.args))
+        # 先在職缺頁設好看板，「找適合我的職缺」會沿用這組設定
         page.goto(f"{self.base}/jobs")
-        board_text = ", ".join(f"{s}:{b}" for s, b in boards)
-        page.get_by_label("看板清單").fill("\n".join(f"{s}:{b}" for s, b in boards))
-        page.get_by_label("職稱關鍵字").fill(keyword)
+        page.get_by_label("看板清單").fill(boards.replace(", ", "\n"))
         page.get_by_role("button", name="找職缺").click()
         self.wait_outcome(".banner.ok")
-        summary = " ".join(page.locator(".banner.ok").first.inner_text().split())
-        failures = [" ".join(t.split()) for t in page.locator(".banner.warn li").all_inner_texts()]
-        rows = page.locator("tbody tr")
-        count = rows.count()
-        if count == 0:
-            raise StepError(
-                f"看板讀完後沒有任何職缺（{summary}）。可以換 --boards 或改 --keyword 再試。"
-            )
-        cells = [rows.nth(i).locator("td").all_inner_texts() for i in range(count)]
-        chosen = next((i for i, c in enumerate(cells) if keyword.lower() in c[1].lower()), 0)
-        company, title, location = (cells[chosen][i].strip() for i in range(3))
-        matched = keyword.lower() in title.lower()
-        link = rows.nth(chosen).get_by_role("link", name="原文")
-        url = link.get_attribute("href") if link.count() else ""
-        self.job_row = rows.nth(chosen)
+        page.goto(self.base)
+        page.get_by_role("button", name="找適合我的職缺").click()
+        self.wait_outcome("#run-done")  # 執行中的頁面每兩秒自己重新整理
+        state = pipeline.load_state(self.store)
+        passed = page.locator("main > table.matches tbody tr")
+        blocked = page.locator("#blocked tbody tr")
         lines = [
-            f"- 操作：看板 {board_text}，關鍵字 `{keyword}`，按「找職缺」。",
-            f"- 看到：{summary}",
-            f"- 看板失敗：{len(failures)} 個",
-            *[f"  - {failure}" for failure in failures],
-            f"- 表格共 {count} 則職缺；選中第 {chosen + 1} 則"
-            + ("（職稱含關鍵字）" if matched else f"（沒有職稱含 `{keyword}` 的，改選第一則）"),
-            f"  - 公司 {company}、職稱 {title}、地點 {location or '—'}",
-            f"  - 原文連結：{url or '—'}（來源看連結的網域與看板代號）",
+            f"- 操作：在職缺頁設定看板 {boards}，回首頁按「找適合我的職缺」，等結果頁出現。",
+            f"- 看板抓回 {state.fetched} 則、符合地點與簽證條件 {state.candidates} 則、"
+            f"進粗篩 {state.shortlisted} 則",
+            f"- 模型打分 {state.scored} 則、通過 {state.passed} 則、"
+            f"新建修改提案 {len(state.tailored)} 份",
+            f"- 失敗：{len(state.failures)} 件",
+            *[f"  - {failure}" for failure in state.failures],
+            f"- 結果頁通過的清單 {passed.count()} 列：",
+            *self.describe_rows(passed),
         ]
-        page.screenshot(path=self.out / "02-找職缺.png", full_page=True)
+        page.screenshot(path=self.out / "02-通過的清單.png", full_page=True)
+        page.locator("#blocked summary").click()
+        lines += [f"- 展開「看被擋掉的」：{blocked.count()} 列：", *self.describe_rows(blocked)]
+        page.screenshot(path=self.out / "02-被擋掉的.png", full_page=True)
+        if passed.count() == 0:
+            raise StepError("這一輪沒有職缺通過，沒有可審查的修改。可以換 --boards 再試。")
         return lines
 
     def step_edits(self) -> list[str]:
         page = self.page
-        self.job_row.get_by_role("button", name="針對這則改履歷").click()
+        page.locator("main > table.matches").get_by_role("link", name="審查修改").first.click()
         # 沒有任何修改時，申請頁直接停在步驟四，所以兩個區塊任一個出現都算建好了
         self.wait_outcome("#edits, #pdf")
         self.app_id = page.url.rsplit("/", 1)[1].split("#")[0].split("?")[0]
         heading = page.locator("h1").first.inner_text().strip()
-        lines = [
-            f"- 操作：在選中的職缺旁按「針對這則改履歷」，建立申請 `{self.app_id}`（{heading}）。"
-        ]
+        lines = [f"- 操作：在結果頁第一則按「審查修改」，打開申請 `{self.app_id}`（{heading}）。"]
         cards = page.locator("article.edit")
         if cards.count() == 0:
             lines.append("- 模型認為這份履歷不用為這則職缺修改（沒有任何修改），沒有可接受的項目。")
@@ -401,15 +412,15 @@ class Session:
 
 STEPS = [
     ("01", "步驟一：匯入公版履歷", "step_resume"),
-    ("02", "步驟二：從看板找職缺", "step_jobs"),
+    ("02", "步驟二：找適合我的職缺", "step_run"),
     ("03", "步驟三：確認修改", "step_edits"),
     ("04", "步驟四：產生 PDF", "step_pdf"),
     ("05", "步驟五：填申請表", "step_fill"),
 ]
 
 
-def choose_llm(args: argparse.Namespace) -> LLM:
-    return demo_llm() if args.offline else get_llm(args.llm)
+def choose_llm(args: argparse.Namespace, role: Literal["write", "screen"] = "write") -> LLM:
+    return demo_llm() if args.offline else get_llm(args.llm, role)
 
 
 def run_steps(session: Session, transcript: Transcript) -> int:
@@ -436,6 +447,7 @@ def run(args: argparse.Namespace) -> int:
     transcript = Transcript(out / "transcript.md")
     try:
         llm = choose_llm(args)
+        screen_llm = choose_llm(args, "screen")
     except LLMError as exc:
         transcript.add("失敗：選模型後端", [f"- 錯誤：{exc}"])
         return 1
@@ -446,19 +458,22 @@ def run(args: argparse.Namespace) -> int:
             f"- 時間：{datetime.now().isoformat(timespec='seconds')}",
             f"- 模式：{'離線（假模型、假看板、自產履歷）' if args.offline else '真的'}",
             f"- 模型後端：{type(llm).__name__}（{llm.name}）",
+            f"- 打分的模型：{type(screen_llm).__name__}（{screen_llm.name}）",
             f"- 履歷：{args.resume or '（離線自產的樣本）'}",
-            f"- 看板：{', '.join(f'{s}:{b}' for s, b in boards)}；關鍵字：{args.keyword}",
+            f"- 看板：{', '.join(f'{s}:{b}' for s, b in boards)}",
             f"- 瀏覽器：{'有畫面' if args.headed else 'headless'}；輸出：{out}",
         ],
     )
     store = Store(out / "run.sqlite")
     try:
-        return drive(args, llm, store, transcript)
+        return drive(args, (llm, screen_llm), store, transcript)
     finally:
         store.close()
 
 
-def drive(args: argparse.Namespace, llm: LLM, store: Store, transcript: Transcript) -> int:
+def drive(
+    args: argparse.Namespace, llms: tuple[LLM, LLM], store: Store, transcript: Transcript
+) -> int:
     out: Path = args.out
     reports: list[FillReport] = []
 
@@ -469,7 +484,10 @@ def drive(args: argparse.Namespace, llm: LLM, store: Store, transcript: Transcri
         return report
 
     fetcher = offline_fetcher if args.offline else jobs.fetch
-    app = create_app(store, llm, out / "data", fetcher=fetcher, filler=filler)
+    llm, screen_llm = llms
+    app = create_app(
+        store, llm, out / "data", fetcher=fetcher, filler=filler, screen_llm=screen_llm
+    )
     with FakeForm() as form, LiveApp(app) as live, sync_playwright() as pw:
         browser = pw.chromium.launch(headless=not args.headed)
         try:
@@ -478,6 +496,7 @@ def drive(args: argparse.Namespace, llm: LLM, store: Store, transcript: Transcri
             session = Session(page, live.url, args, out)
             session.form = form
             session.reports = reports
+            session.store = store
             if args.offline and args.resume is None:
                 session.resume_pdf = render_in_thread(OFFLINE_RESUME, out / "sample-resume.pdf")
             code = run_steps(session, transcript)

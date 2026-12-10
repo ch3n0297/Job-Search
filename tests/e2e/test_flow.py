@@ -204,7 +204,7 @@ def done_steps(page: Page) -> list[str]:
 
 def save_resume(page: Page, base: str, markdown: str = RESUME) -> None:
     page.goto(f"{base}/resume")
-    page.get_by_role("textbox").fill(markdown)
+    page.locator("textarea[name=markdown]").fill(markdown)
     page.get_by_role("button", name="儲存公版履歷").click()
     expect(page.get_by_text("已儲存公版履歷。")).to_be_visible()
 
@@ -260,7 +260,7 @@ def test_full_flow_from_pasted_resume_to_filled_form(
     page.goto(base)
     expect(page.get_by_text("公版履歷：還沒有")).to_be_visible()
     page.get_by_role("link", name="第一步：匯入公版履歷").click()
-    page.get_by_role("textbox").fill(RESUME)
+    page.locator("textarea[name=markdown]").fill(RESUME)
     page.get_by_role("button", name="儲存公版履歷").click()
     expect(page.get_by_text("已儲存公版履歷。")).to_be_visible()
     assert done_steps(page) == ["公版履歷"]
@@ -472,7 +472,7 @@ def test_import_pdf_fills_editor_and_saves_resume(
     page.locator("input[type=file]").set_input_files(str(sample))
     page.get_by_role("button", name="匯入 PDF").click()
     expect(page.get_by_text("這份 Markdown 還沒有儲存")).to_be_visible()
-    editor = page.get_by_role("textbox")
+    editor = page.locator("textarea[name=markdown]")
     expect(editor).to_have_value(re.compile(r"^# Jane Doe"))
     assert done_steps(page) == []
 
@@ -480,6 +480,81 @@ def test_import_pdf_fills_editor_and_saves_resume(
     expect(page.get_by_text("已儲存公版履歷。")).to_be_visible()
     page.get_by_role("link", name="履歷小幫手").click()
     expect(page.get_by_text("公版履歷：已儲存")).to_be_visible()
+
+
+def test_import_pdf_shows_extracted_profile_and_lets_you_edit_it(
+    start_app: Callable[..., str], tmp_path: Path, page: Page
+) -> None:
+    base = start_app()
+    sample = render_sample_pdf(tmp_path / "sample.pdf")
+
+    page.goto(f"{base}/resume")
+    page.locator("input[type=file]").set_input_files(str(sample))
+    page.get_by_role("button", name="匯入 PDF").click()
+    expect(page.get_by_text("這份 Markdown 還沒有儲存")).to_be_visible()
+    expect(page.get_by_role("heading", name="請確認基本資料（之後會填進申請表）")).to_be_visible()
+    expect(page.get_by_label("Email")).to_have_value("jane@example.com")
+    expect(page.get_by_label("名", exact=True)).to_have_value("Jane")
+    expect(page.get_by_label("姓", exact=True)).to_have_value("Doe")
+    expect(page.get_by_role("heading", name="履歷輪廓")).to_be_visible()
+    expect(page.get_by_text("Python、React")).to_be_visible()
+
+    page.get_by_label("所在地").fill("Taipei")
+    page.get_by_role("button", name="儲存公版履歷").click()
+    expect(page.get_by_text("已儲存公版履歷。")).to_be_visible()
+    expect(page.get_by_label("所在地")).to_have_value("Taipei")
+    expect(page.get_by_label("Email")).to_have_value("jane@example.com")
+    expect(page.get_by_label("名", exact=True)).to_have_value("Jane")
+    expect(page.get_by_role("heading", name="履歷輪廓")).to_be_visible()
+    expect(page.get_by_role("button", name="儲存基本資料")).to_be_visible()
+
+
+def run_fetcher(source: str, board: str) -> list[Job]:
+    """只有 baseten 這個看板有職缺：兩則符合履歷技能的、一則職稱帶 engineer 但不相干的。"""
+    if board != "baseten":
+        return []
+    fits = "We build things with React and Python."
+    return [
+        make_job(board, "Backend Engineer").model_copy(update={"description": fits}),
+        make_job(board, "Platform Engineer").model_copy(update={"description": fits}),
+        make_job(board, "Field Engineer").model_copy(
+            update={"description": "Repair cooling equipment."}
+        ),
+    ]
+
+
+def test_find_matching_jobs_then_review_the_first_proposal(
+    start_app: Callable[..., str], tmp_path: Path, page: Page
+) -> None:
+    base = start_app(fetcher=run_fetcher)
+    sample = render_sample_pdf(tmp_path / "sample.pdf")
+    page.goto(f"{base}/resume")
+    page.locator("input[type=file]").set_input_files(str(sample))
+    page.get_by_role("button", name="匯入 PDF").click()
+    expect(page.get_by_text("這份 Markdown 還沒有儲存")).to_be_visible()
+    page.locator("textarea[name=markdown]").fill(RESUME)  # 示範模型整理不出條列，換成有條列的
+    page.get_by_role("button", name="儲存公版履歷").click()
+    expect(page.get_by_text("已儲存公版履歷。")).to_be_visible()
+
+    page.goto(base)
+    page.get_by_role("button", name="找適合我的職缺").click()
+
+    # 背景執行中，頁面靠 <meta refresh> 自己重新整理，直到結果出現
+    expect(page.get_by_role("heading", name="通過的職缺（2 則）")).to_be_visible()
+    expect(page.locator("main > table.matches tbody tr")).to_have_count(2)
+    expect(page.get_by_role("cell", name="Backend Engineer")).to_be_visible()
+    expect(page.get_by_role("cell", name="Platform Engineer")).to_be_visible()
+
+    expect(page.get_by_text("看被擋掉的（1 則）")).to_be_visible()
+    expect(page.get_by_role("cell", name="Field Engineer")).to_be_hidden()
+    page.get_by_text("看被擋掉的（1 則）").click()
+    expect(page.get_by_role("cell", name="Field Engineer")).to_be_visible()
+    expect(page.locator("#blocked").get_by_role("button", name="針對這則改履歷")).to_have_count(1)
+
+    page.get_by_role("link", name="審查修改").first.click()
+    expect(page.get_by_text("共 3 條修改")).to_be_visible()
+    expect(edit_card(page, "e1").locator(".tag")).to_have_text("待確認")
+    expect(edit_card(page, "e3").locator(".tag")).to_have_text("待確認")
 
 
 class CountingLLM:
@@ -529,12 +604,13 @@ def test_drop_pdf_on_resume_page_then_import_and_preview(
 
     page.get_by_role("button", name="匯入 PDF").click()
     expect(page.get_by_text("這份 Markdown 還沒有儲存")).to_be_visible()
-    expect(page.get_by_role("textbox")).to_have_value(re.compile(r"^# Jane Doe"))
-    assert llm.calls == 1
-    expect(page.get_by_role("link", name="開啟上次上傳的原始 PDF（sample.pdf）")).to_be_visible()
+    expect(page.locator("textarea[name=markdown]")).to_have_value(re.compile(r"^# Jane Doe"))
+    assert llm.calls == 2  # 整理 Markdown 一次、抽基本資料一次
+    expect(page.get_by_role("link", name="開啟上次上傳的原始 PDF")).to_have_count(0)  # 還沒儲存
 
     page.get_by_role("button", name="儲存公版履歷").click()
     expect(page.get_by_text("已儲存公版履歷。")).to_be_visible()
+    expect(page.get_by_role("link", name="開啟上次上傳的原始 PDF（sample.pdf）")).to_be_visible()
     preview = page.frame_locator("iframe.preview")
     expect(preview.get_by_text("Jane Doe").first).to_be_visible()
     source = page.request.get(f"{base}/resume/source.pdf")

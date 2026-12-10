@@ -9,6 +9,9 @@ from pydantic import BaseModel, ConfigDict, ValidationError
 
 from jobapply import llm as llm_module
 from jobapply.llm import AnthropicLLM, ClaudeCliLLM, FakeLLM, LLMError, demo_llm, get_llm
+from jobapply.match import judge
+from jobapply.models import Job, ResumeOutline
+from jobapply.outline import ResumeFacts, extract
 from jobapply.resume_import import MarkdownDoc
 from jobapply.tailor import Proposal
 
@@ -241,7 +244,7 @@ def test_fake_rejects_handler_returning_wrong_type():
 
 @pytest.fixture
 def clean_env(monkeypatch):
-    for key in ("JOBAPPLY_LLM", "JOBAPPLY_MODEL", "ANTHROPIC_API_KEY"):
+    for key in ("JOBAPPLY_LLM", "JOBAPPLY_MODEL", "JOBAPPLY_SCREEN_MODEL", "ANTHROPIC_API_KEY"):
         monkeypatch.delenv(key, raising=False)
     monkeypatch.setattr(llm_module.shutil, "which", lambda name: None)
     return monkeypatch
@@ -287,6 +290,31 @@ def test_get_llm_model_override(clean_env):
 
     assert get_llm("cli").model == "custom-model"
     assert get_llm("api").model == "custom-model"
+
+
+def test_get_llm_default_models_depend_on_backend_and_role(clean_env):
+    assert get_llm("api").model == "claude-sonnet-5-5"
+    assert get_llm("api", "screen").model == "claude-haiku-5-5"
+    assert get_llm("cli").model == "sonnet"
+    assert get_llm("cli", "screen").model == "haiku"
+
+
+def test_get_llm_each_env_variable_overrides_only_its_own_role(clean_env):
+    clean_env.setenv("JOBAPPLY_MODEL", "write-x")
+
+    assert get_llm("api").model == "write-x"
+    assert get_llm("api", "screen").model == "claude-haiku-5-5"
+
+    clean_env.setenv("JOBAPPLY_SCREEN_MODEL", "screen-x")
+
+    assert get_llm("api", "screen").model == "screen-x"
+    assert get_llm("cli", "screen").model == "screen-x"
+    assert get_llm("cli").model == "write-x"
+
+
+def test_get_llm_fake_is_the_demo_for_both_roles(clean_env):
+    assert isinstance(get_llm("fake", "screen"), FakeLLM)
+    assert isinstance(get_llm("fake", "write"), FakeLLM)
 
 
 # --- demo_llm ---
@@ -342,3 +370,63 @@ def test_demo_proposal_without_bullets_is_empty():
     proposal = demo_llm().complete("s", "TARGETS:\ns1.l1\tplain line\n", Proposal)
 
     assert proposal.edits == []
+
+
+DEMO_RESUME = (
+    "# Jane Doe\n\njane@example.com | (415) 555-0100 | github.com/janedoe, "
+    "linkedin.com/in/jane\n\nBuilt a dashboard using React and Python.\n"
+)
+
+
+def test_demo_facts_are_read_from_the_text():
+    facts = demo_llm().complete("s", DEMO_RESUME, ResumeFacts)
+
+    assert (facts.first_name, facts.last_name) == ("Jane", "Doe")
+    assert facts.email == "jane@example.com"
+    assert facts.phone == "(415) 555-0100"
+    assert facts.github == "github.com/janedoe"
+    assert facts.linkedin == "linkedin.com/in/jane"
+    assert facts.skills == ["Python", "React"]
+
+
+def test_demo_facts_leave_missing_details_empty():
+    facts = demo_llm().complete("s", "Cher\nSang in Rust.\n", ResumeFacts)
+
+    assert (facts.first_name, facts.last_name) == ("Cher", "")
+    assert (facts.email, facts.phone, facts.linkedin, facts.github) == ("", "", "", "")
+    assert facts.skills == []
+
+
+def test_demo_facts_from_empty_text_are_empty():
+    facts = demo_llm().complete("s", "", ResumeFacts)
+
+    assert (facts.first_name, facts.last_name) == ("", "")
+
+
+def test_demo_facts_pass_the_resume_text_check():
+    result = extract(DEMO_RESUME, demo_llm())
+
+    assert result.dropped == []
+    assert result.profile.email == "jane@example.com"
+    assert result.profile.phone == "(415) 555-0100"
+    assert result.outline.skills == ["Python", "React"]
+
+
+def test_demo_judge_has_passed_and_blocked_in_one_batch_and_is_fixed():
+    outline = ResumeOutline(skills=["Python", "SQL"])
+    batch = [
+        Job(id="hit", source="manual", company="A", title="Backend", description="Python, SQL"),
+        Job(id="miss", source="manual", company="B", title="Chef", description="Cook meals"),
+    ]
+
+    first = judge(outline, batch, demo_llm(), "now")
+    again = judge(outline, batch, demo_llm(), "now")
+
+    assert {score.job_id: score.passed for score in first} == {"hit": True, "miss": False}
+    assert first == again
+
+
+def test_demo_judge_with_no_skills_in_outline_blocks_everything():
+    job = Job(id="a", source="manual", company="A", title="Dev", description="Python")
+
+    assert [s.passed for s in judge(ResumeOutline(), [job], demo_llm(), "now")] == [False]

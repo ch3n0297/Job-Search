@@ -1,0 +1,92 @@
+{% extends "base.html" %}
+{% block head %}{% if state.status == "running" %}<meta http-equiv="refresh" content="2">{% endif %}{% endblock %}
+{% block content %}
+{% macro table(rows) %}
+<table class="matches">
+  <thead>
+    <tr><th>公司</th><th>職稱</th><th>地點</th><th>分數</th><th>理由</th><th>落差</th><th></th></tr>
+  </thead>
+  <tbody>
+  {% for row in rows %}
+  <tr>
+    <td>{{ row.job.company }}</td>
+    <td>
+      {% if row.job.url.startswith(("http://", "https://")) %}<a href="{{ row.job.url }}" target="_blank" rel="noopener noreferrer">{{ row.job.title }}</a>{% else %}{{ row.job.title }}{% endif %}
+    </td>
+    <td>{{ row.job.location or "—" }}</td>
+    <td>技能 {{ row.score.skills }}・資歷 {{ row.score.level }}・領域 {{ row.score.domain }}<br><b>總分 {{ row.score.total }}</b></td>
+    <td>{{ row.score.reason }}</td>
+    <td>{{ row.score.gap or "—" }}</td>
+    <td>
+      {% if row.application %}
+      <a class="button primary small" href="/applications/{{ row.application }}">審查修改</a>
+      {% else %}
+      <form method="post" action="/applications" data-busy-text="處理中，大約需要十到三十秒…">
+        <input type="hidden" name="job_id" value="{{ row.job.id }}">
+        <button class="button secondary small" type="submit">針對這則改履歷</button>
+      </form>
+      {% endif %}
+    </td>
+  </tr>
+  {% endfor %}
+  </tbody>
+</table>
+{% endmacro %}
+<h1>找適合我的職缺</h1>
+{% if state.status == "running" %}
+<section class="card" id="run-running">
+  <p><b>{{ state.stage or "準備中" }}</b></p>
+  <p class="muted">
+    看板抓回 {{ state.fetched }} 則・符合條件 {{ state.candidates }} 則・進粗篩 {{ state.shortlisted }} 則・已打分 {{ state.scored }} 則
+  </p>
+  <p class="muted">這一頁每兩秒自己更新；可以離開，之後從首頁回來看。</p>
+</section>
+{% elif state.status == "done" %}
+<div class="banner ok" id="run-done">
+  看板抓回 {{ state.fetched }} 則，符合條件 {{ state.candidates }} 則，進粗篩 {{ state.shortlisted }} 則，通過 {{ state.passed }} 則。
+</div>
+{% if state.failures %}
+<div class="banner warn">
+  <p>這幾件沒做成（其他不受影響）：</p>
+  <ul>{% for failure in state.failures %}<li>{{ failure }}</li>{% endfor %}</ul>
+</div>
+{% endif %}
+<p class="muted">修改提案都還在「待確認」，由你逐條決定；這裡不會自動接受任何修改。</p>
+
+<h2>通過的職缺（{{ passed|length }} 則）</h2>
+{% if passed %}
+{{ table(passed) }}
+{% else %}
+<p class="muted">這一輪沒有職缺通過。可以看下面被擋掉的，不同意的話自己選。</p>
+{% endif %}
+
+<details id="blocked">
+  <summary>看被擋掉的（{{ blocked|length }} 則）</summary>
+  {% if blocked %}
+  {{ table(blocked) }}
+  {% else %}
+  <p class="muted">沒有被擋掉的。</p>
+  {% endif %}
+</details>
+<p class="muted">沒進粗篩的職缺都在<a href="/jobs">職缺清單</a>。</p>
+
+<form method="post" action="/run">
+  <button class="button secondary" type="submit">再跑一輪</button>
+</form>
+{% elif state.status == "failed" %}
+<div class="banner error" role="alert">{{ state.error }}</div>
+{% if state.failures %}
+<div class="banner warn">
+  <ul>{% for failure in state.failures %}<li>{{ failure }}</li>{% endfor %}</ul>
+</div>
+{% endif %}
+<form method="post" action="/run">
+  <button class="button primary" type="submit">再試一次</button>
+</form>
+{% else %}
+<p>按下面的按鈕，程式會依序抓看板職缺、粗篩、請模型打分，再對最適合的幾則各提出一份待你審查的修改。</p>
+<form method="post" action="/run">
+  <button class="button primary" type="submit">找適合我的職缺</button>
+</form>
+{% endif %}
+{% endblock %}

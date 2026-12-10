@@ -1,6 +1,7 @@
+import contextlib
 import json
 import re
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from datetime import datetime
 from html import unescape
 from pathlib import Path
@@ -13,11 +14,14 @@ from playwright.sync_api import Error as PlaywrightError
 from pypdf import PdfWriter
 
 from jobapply import fill as fill_mod
-from jobapply import resume_import
+from jobapply import pipeline, resume_import
+from jobapply.boards import DEFAULT_BOARDS
 from jobapply.fill import FillAction, FillReport, Profile
 from jobapply.jobs import JobSourceError
 from jobapply.llm import FakeLLM, LLMError, demo_llm
-from jobapply.models import Application, Edit, Job
+from jobapply.match import RatingBatch
+from jobapply.models import Application, Edit, Job, MatchScore, ResumeOutline, RunState
+from jobapply.outline import ResumeFacts
 from jobapply.store import Store
 from jobapply.tailor import Proposal, StructureError
 from jobapply.web import app as web_app
@@ -85,7 +89,9 @@ def rec() -> Recorder:
     return Recorder()
 
 
-def make_client(store: Store, tmp_path: Path, rec: Recorder, llm=None, fetcher=None) -> TestClient:
+def make_client(
+    store: Store, tmp_path: Path, rec: Recorder, llm=None, fetcher=None, **options
+) -> TestClient:
     kwargs = {"fetcher": fetcher} if fetcher else {}
     app = create_app(
         store,
@@ -94,6 +100,7 @@ def make_client(store: Store, tmp_path: Path, rec: Recorder, llm=None, fetcher=N
         pdf_renderer=rec.pdf_renderer,
         filler=rec.filler,
         **kwargs,
+        **options,
     )
     return TestClient(app)
 
@@ -103,14 +110,28 @@ def client(store: Store, tmp_path: Path, rec: Recorder) -> TestClient:
     return make_client(store, tmp_path, rec)
 
 
-def test_jobs_form_defaults_do_not_require_sponsorship(client: TestClient) -> None:
-    html = client.get("/jobs").text
-    boxes = {
+def boxes_of(html: str) -> dict[str, str]:
+    return {
         name: re.search(rf'<input type="checkbox" name="{name}"[^>]*>', html)[0]
         for name in ("california", "remote", "sponsorship")
     }
+
+
+def test_jobs_form_defaults_to_needing_sponsorship(client: TestClient) -> None:
+    boxes = boxes_of(client.get("/jobs").text)
     assert "checked" in boxes["california"]
     assert "checked" in boxes["remote"]
+    assert "checked" in boxes["sponsorship"]
+
+
+def test_unticking_sponsorship_is_remembered_by_the_jobs_form(
+    store: Store, tmp_path: Path, rec: Recorder
+) -> None:
+    client = make_client(store, tmp_path, rec, fetcher=lambda source, board: [])
+    client.post("/jobs/fetch", data={"boards": "greenhouse:acme", "california": "on"})
+    boxes = boxes_of(client.get("/jobs").text)
+    assert "checked" in boxes["california"]
+    assert "checked" not in boxes["remote"]
     assert "checked" not in boxes["sponsorship"]
 
 
@@ -819,11 +840,38 @@ def import_pdf(client: TestClient, name: str = "cv.pdf", data: bytes = b"%PDF-1.
     return client.post("/resume/import", files={"file": (name, data, "application/pdf")})
 
 
+def import_id_of(html: str) -> str:
+    found = re.search(r'name="import_id" value="([0-9a-f]+)"', html)
+    assert found, "匯入頁沒有帶 import_id"
+    return found[1]
+
+
+def form_values(html: str) -> dict[str, str]:
+    """頁面上基本資料輸入框現在的值。"""
+    return {
+        name: unescape(value)
+        for name, value in re.findall(r'<input type="text" name="(\w+)" value="([^"]*)"', html)
+    }
+
+
+def confirm(client: TestClient, imported_html: str, markdown: str = "# Jane Doe", **changes: str):
+    """照匯入頁的表單送出：Markdown、import_id、基本資料輸入框現在的值，可以改幾欄。"""
+    data = {
+        "markdown": markdown,
+        "import_id": import_id_of(imported_html),
+        **form_values(imported_html),
+        **changes,
+    }
+    return client.post("/resume", data=data)
+
+
 def test_import_records_the_source_pdf_and_serves_it(
     client: TestClient, store: Store, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     patch_pdf(monkeypatch, "Jane Doe\nBuilt dashboards")
-    page = import_pdf(client, "my cv.pdf", b"%PDF-1.4 original")
+    imported = import_pdf(client, "my cv.pdf", b"%PDF-1.4 original")
+    assert store.get_meta("resume_source_pdf") is None  # 還沒按儲存，來源檔不記
+    page = confirm(client, imported.text)
     saved = Path(store.get_meta("resume_source_pdf") or "")
     assert saved.parent == (tmp_path / "data" / "uploads").resolve()
     assert saved.read_bytes() == b"%PDF-1.4 original"
@@ -883,7 +931,7 @@ def test_source_pdf_that_was_deleted_is_404_not_500(
     client: TestClient, store: Store, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     patch_pdf(monkeypatch, "Jane Doe\nBuilt dashboards")
-    import_pdf(client)
+    confirm(client, import_pdf(client).text)
     Path(store.get_meta("resume_source_pdf") or "").unlink()
     response = client.get("/resume/source.pdf")
     assert response.status_code == 404
@@ -897,11 +945,478 @@ def test_resume_page_escapes_the_source_file_name(
     patch_pdf(monkeypatch, "Jane Doe\nBuilt dashboards")
     page = client.get("/resume").text
     assert "開啟上次上傳的原始 PDF" not in page
-    page = import_pdf(client, "<b>x</b>.pdf").text
+    page = confirm(client, import_pdf(client, "<b>x</b>.pdf").text).text
     assert "<b>x</b>.pdf" not in page
     assert "&lt;b&gt;x&lt;/b&gt;.pdf" in page
     link = re.search(r'<a [^>]*href="/resume/source.pdf"[^>]*>', page)
     assert link and 'target="_blank"' in link[0] and "noopener" in link[0]
+
+
+def facts_llm(**overrides: object) -> FakeLLM:
+    """匯入用的假模型：Markdown 固定，抽取回 overrides 指定的值。"""
+    fields: dict[str, object] = {
+        "first_name": "",
+        "last_name": "",
+        "email": "",
+        "phone": "",
+        "linkedin": "",
+        "github": "",
+        "website": "",
+        "location": "",
+        "titles": [],
+        "seniority": "unknown",
+        "years": None,
+        "skills": [],
+        "domains": [],
+        "target_roles": [],
+        "summary": "",
+    }
+    fields.update(overrides)
+    return FakeLLM(
+        {
+            resume_import.MarkdownDoc: lambda s, u: resume_import.MarkdownDoc(
+                markdown="# Jane Doe"
+            ),
+            ResumeFacts: lambda s, u: ResumeFacts.model_validate(fields),
+        }
+    )
+
+
+CONTACT_RESUME = "Jane Doe\njane@example.com | (415) 555-0100\nBuilt things with Python and React."
+
+
+JANE = Profile(first_name="Jane", last_name="Doe", email="jane@example.com", phone="(415) 555-0100")
+
+
+def test_import_shows_editable_profile_fields_without_saving_anything(
+    client: TestClient, store: Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    patch_pdf(monkeypatch, CONTACT_RESUME)
+    page = import_pdf(client).text
+
+    assert store.get_profile() == Profile()
+    assert store.get_outline() is None
+    assert store.get_resume() is None
+    assert store.get_meta("resume_source_pdf") is None
+    assert form_values(page) == JANE.model_dump()
+    assert "請確認基本資料（之後會填進申請表）" in page
+    assert "這些是從履歷自動抽出來的，請看一眼有沒有抽錯" in page
+    assert "履歷輪廓" in page
+    assert "Python、React" in page
+    assert "適合投的職務" in page
+    assert "沒有採用" not in page
+    assert "沒能自動抽出基本資料" not in page
+
+
+def test_import_page_has_profile_and_markdown_in_one_form_posting_to_resume(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    patch_pdf(monkeypatch, CONTACT_RESUME)
+    page = import_pdf(client).text
+
+    form = re.search(r'<form method="post" action="/resume">(.*?)</form>', page, re.S)
+    assert form is not None
+    inside = form[1]
+    assert 'name="import_id"' in inside
+    assert 'name="email"' in inside
+    assert '<textarea name="markdown"' in inside
+    assert "儲存公版履歷" in inside
+    assert 'action="/profile"' not in page
+
+
+def test_saving_after_an_import_applies_the_confirmed_profile_and_the_outline(
+    client: TestClient, store: Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    patch_pdf(monkeypatch, CONTACT_RESUME)
+
+    confirm(client, import_pdf(client).text)
+
+    assert store.get_profile() == JANE
+    outline = store.get_outline()
+    assert outline is not None
+    assert outline.skills == ["Python", "React"]
+    assert store.get_pending() is None
+    saved = client.get("/resume").text
+    assert 'name="email" value="jane@example.com"' in saved
+    assert 'name="first_name" value="Jane"' in saved
+    assert "Python、React" in saved
+    assert "適合投的職務" in saved
+
+
+def test_the_phone_changed_on_the_import_page_is_what_gets_saved(
+    client: TestClient, store: Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store.save_profile(Profile(phone="02-1111-2222"))
+    patch_pdf(monkeypatch, CONTACT_RESUME)
+    imported = import_pdf(client).text
+    assert form_values(imported)["phone"] == "02-1111-2222"  # 已存的值優先成為預設值
+
+    page = confirm(client, imported, phone=" 0912-345-678 ", location="Taipei")
+
+    assert page.status_code == 200
+    assert store.get_profile() == JANE.model_copy(
+        update={"phone": "0912-345-678", "location": "Taipei"}
+    )  # 人改過的值直接存，頭尾空白去掉，不再和已存的值合併
+
+
+def test_a_field_emptied_on_the_import_page_is_saved_empty(
+    client: TestClient, store: Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store.save_profile(Profile(email="me@a.com"))
+    patch_pdf(monkeypatch, CONTACT_RESUME)
+
+    confirm(client, import_pdf(client).text, email="")
+
+    assert store.get_profile().email == ""
+    assert store.get_profile().first_name == "Jane"
+
+
+def test_saving_twice_after_one_import_applies_it_only_once(
+    client: TestClient, store: Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    patch_pdf(monkeypatch, CONTACT_RESUME)
+    imported = import_pdf(client).text
+    confirm(client, imported)
+    store.clear_outline()
+
+    confirm(client, imported, "# Jane Doe\n\nedited", first_name="Janet", email="")
+
+    assert store.get_outline() is None  # 同一個 import_id 用過就失效，輪廓沒有被再套用
+    assert store.get_profile() == JANE.model_copy(update={"first_name": "Janet", "email": ""})
+
+
+def test_saving_without_an_import_leaves_profile_and_outline_alone(
+    client: TestClient, store: Store
+) -> None:
+    store.save_profile(Profile(email="me@a.com"))
+    store.save_outline(ResumeOutline(titles=["Old Title"]))
+
+    assert client.post("/resume", data={"markdown": "# Jane Doe"}).status_code == 200
+
+    assert store.get_profile() == Profile(email="me@a.com")
+    assert store.get_outline() == ResumeOutline(titles=["Old Title"])
+
+
+def test_a_save_rejected_for_a_missing_name_stores_nothing_and_keeps_what_was_typed(
+    client: TestClient, store: Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    patch_pdf(monkeypatch, CONTACT_RESUME)
+    imported = import_pdf(client).text
+
+    rejected = confirm(client, imported, "## no name", phone="0912-345-678")
+
+    assert rejected.status_code == 400
+    assert store.get_profile() == Profile()
+    assert store.get_outline() is None
+    assert store.get_resume() is None
+    assert form_values(rejected.text)["phone"] == "0912-345-678"  # 使用者剛才填的值還在
+    assert form_values(rejected.text)["email"] == "jane@example.com"
+    assert "## no name" in rejected.text
+
+    assert store.get_pending() is not None
+    saved = confirm(client, rejected.text)  # 錯誤頁的輸入框與 import_id 都還在，補好姓名再送
+    assert saved.status_code == 200
+    assert store.get_profile().phone == "0912-345-678"
+    assert store.get_outline() is not None
+
+
+def test_import_page_prefills_with_saved_values_over_extracted_ones(
+    client: TestClient, store: Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store.save_profile(Profile(email="me@a.com"))
+    patch_pdf(monkeypatch, CONTACT_RESUME)
+
+    page = import_pdf(client).text
+
+    assert form_values(page)["email"] == "me@a.com"
+    assert form_values(page)["first_name"] == "Jane"
+    assert store.get_profile() == Profile(email="me@a.com")
+
+
+# 匯入識別值：輪廓與來源 PDF 只在「儲存的是這一次匯入」時才換
+
+
+def save_plain(client: TestClient, markdown: str = "# Jane Doe\n\nedited"):
+    """從一般的履歷頁儲存：只送 Markdown。"""
+    return client.post("/resume", data={"markdown": markdown})
+
+
+class SwitchLLM:
+    """換掉 inner，同一個服務就能連續匯入兩份不同的履歷。"""
+
+    name = "switch"
+
+    def __init__(self, inner: FakeLLM) -> None:
+        self.inner = inner
+
+    def complete(self, system, user, schema):
+        return self.inner.complete(system, user, schema)
+
+
+@pytest.fixture
+def switch() -> SwitchLLM:
+    return SwitchLLM(facts_llm())
+
+
+@pytest.fixture
+def ab_client(store: Store, tmp_path: Path, rec: Recorder, switch: SwitchLLM) -> TestClient:
+    return make_client(store, tmp_path, rec, llm=switch)
+
+
+def import_a(client: TestClient, switch: SwitchLLM, monkeypatch: pytest.MonkeyPatch) -> str:
+    patch_pdf(monkeypatch, "Ann Lee\nann@example.com\nBuilt things with Go.")
+    switch.inner = facts_llm(
+        first_name="Ann", last_name="Lee", email="ann@example.com", skills=["Go"]
+    )
+    return import_pdf(client, "a.pdf").text
+
+
+def import_b(client: TestClient, switch: SwitchLLM, monkeypatch: pytest.MonkeyPatch) -> str:
+    patch_pdf(monkeypatch, "Bob Ray\nbob@example.com\nBuilt things with Rust.")
+    switch.inner = facts_llm(
+        first_name="Bob", last_name="Ray", email="bob@example.com", skills=["Rust"]
+    )
+    return import_pdf(client, "b.pdf").text
+
+
+def test_importing_b_without_saving_leaves_a_alone_even_when_a_plain_page_saves(
+    ab_client: TestClient, store: Store, switch: SwitchLLM, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    confirm(ab_client, import_a(ab_client, switch, monkeypatch))
+    outline_a, profile_a = store.get_outline(), store.get_profile()
+    source_a = store.get_meta("resume_source_pdf")
+    assert outline_a is not None and outline_a.skills == ["Go"]
+
+    import_b(ab_client, switch, monkeypatch)
+    ab_client.get("/resume")
+    saved = save_plain(ab_client)
+
+    assert saved.status_code == 200
+    assert store.get_outline() == outline_a
+    assert store.get_profile() == profile_a
+    assert store.get_meta("resume_source_name") == "a.pdf"
+    assert store.get_meta("resume_source_pdf") == source_a
+    assert store.get_resume() == "# Jane Doe\n\nedited"
+
+
+def failing_imports(
+    monkeypatch: pytest.MonkeyPatch, switch: SwitchLLM
+) -> dict[str, Callable[[TestClient], httpx.Response]]:
+    def not_a_pdf(client: TestClient) -> httpx.Response:
+        return client.post("/resume/import", files={"file": ("b.txt", b"hello", "text/plain")})
+
+    def scanned(client: TestClient) -> httpx.Response:
+        patch_pdf(monkeypatch, "  ")  # pdf_text 丟 ValueError
+        return import_pdf(client, "b.pdf")
+
+    def markdown_fails(client: TestClient) -> httpx.Response:
+        patch_pdf(monkeypatch, "Bob Ray\nbob@example.com")
+        switch.inner = FakeLLM()  # to_markdown 丟 LLMError
+        return import_pdf(client, "b.pdf")
+
+    return {"not-a-pdf": not_a_pdf, "scanned": scanned, "markdown-fails": markdown_fails}
+
+
+@pytest.mark.parametrize("failure", ["not-a-pdf", "scanned", "markdown-fails"])
+def test_a_failed_import_after_an_unsaved_one_leaves_nothing_to_apply(
+    ab_client: TestClient,
+    store: Store,
+    switch: SwitchLLM,
+    monkeypatch: pytest.MonkeyPatch,
+    failure: str,
+) -> None:
+    page_a = import_a(ab_client, switch, monkeypatch)
+
+    failed = failing_imports(monkeypatch, switch)[failure](ab_client)
+
+    assert failed.status_code >= 400
+    assert store.get_pending() is None
+    assert save_plain(ab_client).status_code == 200  # 從一般履歷頁儲存
+    assert store.get_outline() is None
+    assert store.get_profile() == Profile()
+    confirm(ab_client, page_a)  # A 那一頁的表單（A 的 import_id）也套用不了
+    assert store.get_outline() is None
+    assert store.get_meta("resume_source_pdf") is None
+    assert store.get_meta("resume_source_name") is None
+
+
+def test_the_source_file_changes_only_when_b_itself_is_saved(
+    ab_client: TestClient, store: Store, switch: SwitchLLM, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    confirm(ab_client, import_a(ab_client, switch, monkeypatch))
+    source_a = store.get_meta("resume_source_pdf")
+    assert store.get_meta("resume_source_name") == "a.pdf"
+
+    page_b = import_b(ab_client, switch, monkeypatch)
+    assert store.get_meta("resume_source_name") == "a.pdf"  # 匯入 B 還沒儲存，仍是 A 的
+    assert store.get_meta("resume_source_pdf") == source_a
+
+    confirm(ab_client, page_b)
+    assert store.get_meta("resume_source_name") == "b.pdf"
+    assert store.get_meta("resume_source_pdf") not in (None, source_a)
+    outline = store.get_outline()
+    assert outline is not None and outline.skills == ["Rust"]
+
+
+def test_saving_from_the_page_of_an_earlier_import_does_not_apply_its_outline(
+    ab_client: TestClient, store: Store, switch: SwitchLLM, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    page_a = import_a(ab_client, switch, monkeypatch)
+    page_b = import_b(ab_client, switch, monkeypatch)
+
+    confirm(ab_client, page_a)  # A 那一頁的 import_id 已經被 B 的匯入取代
+
+    assert store.get_outline() is None
+    assert store.get_meta("resume_source_name") is None
+    pending = store.get_pending()
+    assert pending is not None and pending.import_id == import_id_of(page_b)  # 暫存也沒動
+
+    confirm(ab_client, page_b)
+    outline = store.get_outline()
+    assert outline is not None and outline.skills == ["Rust"]
+    assert store.get_meta("resume_source_name") == "b.pdf"
+
+
+def test_importing_a_then_b_then_saving_applies_only_b(
+    ab_client: TestClient, store: Store, switch: SwitchLLM, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import_a(ab_client, switch, monkeypatch)
+    page_b = import_b(ab_client, switch, monkeypatch)
+
+    confirm(ab_client, page_b)
+
+    outline = store.get_outline()
+    assert outline is not None and outline.skills == ["Rust"]
+    assert store.get_profile().first_name == "Bob"
+    assert store.get_meta("resume_source_name") == "b.pdf"
+
+
+def test_import_lists_values_that_are_not_in_the_resume(
+    store: Store, tmp_path: Path, rec: Recorder, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    llm = facts_llm(first_name="Jane", email="evil@x.com", skills=["Python", "Rust"])
+    client = make_client(store, tmp_path, rec, llm=llm)
+    patch_pdf(monkeypatch, "Jane Doe\nPython")
+
+    page = import_pdf(client).text
+
+    assert "以下的值在履歷原文找不到，沒有採用" in page
+    assert "email：evil@x.com" in page
+    assert "skills：Rust" in page
+    confirm(client, page)
+    assert store.get_profile() == Profile(first_name="Jane")
+    outline = store.get_outline()
+    assert outline is not None and outline.skills == ["Python"]
+    assert "沒有採用" not in client.get("/resume").text
+
+
+def test_import_survives_a_failed_extraction(
+    store: Store, tmp_path: Path, rec: Recorder, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store.save_profile(Profile(email="me@a.com"))
+    only_markdown = FakeLLM(
+        {resume_import.MarkdownDoc: lambda s, u: resume_import.MarkdownDoc(markdown="# Jane Doe")}
+    )
+    client = make_client(store, tmp_path, rec, llm=only_markdown)
+    patch_pdf(monkeypatch, CONTACT_RESUME)
+
+    response = import_pdf(client)
+
+    assert response.status_code == 200
+    assert "# Jane Doe" in response.text
+    assert "沒能自動抽出基本資料；請在下面自己填，再按「儲存公版履歷」" in response.text
+    assert form_values(response.text)["email"] == "me@a.com"  # 抽不到也照樣有輸入框，帶已存的值
+    assert store.get_outline() is None
+    assert store.get_profile() == Profile(email="me@a.com")
+    assert store.get_meta("resume_source_pdf") is None  # 還沒儲存
+    confirm(client, response.text, phone="0912-345-678")
+    assert store.get_profile() == Profile(email="me@a.com", phone="0912-345-678")
+    assert store.get_meta("resume_source_pdf") is not None
+    assert "沒能自動抽出基本資料" not in client.get("/resume").text
+
+
+def test_resume_page_without_outline_shows_only_the_profile_form(client: TestClient) -> None:
+    page = client.get("/resume").text
+
+    assert 'action="/profile"' in page
+    assert 'name="next" value="/resume"' in page
+    assert "履歷輪廓" not in page
+
+
+def test_profile_form_on_resume_page_saves_and_returns_there(
+    client: TestClient, store: Store
+) -> None:
+    page = client.post("/profile", data={"first_name": "Ada", "next": "/resume"})
+
+    assert page.status_code == 200
+    assert str(page.url).endswith("/resume")
+    assert store.get_profile() == Profile(first_name="Ada")
+    assert 'name="first_name" value="Ada"' in page.text
+
+
+def test_import_page_has_no_form_posting_to_profile_but_the_saved_page_does(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    patch_pdf(monkeypatch, CONTACT_RESUME)
+
+    imported = import_pdf(client).text
+    saved = client.get("/resume").text
+
+    assert 'action="/profile"' not in imported
+    assert 'name="import_id"' in imported
+    assert 'action="/profile"' in saved
+    assert 'name="import_id"' not in saved
+    assert "請確認基本資料" not in saved
+
+
+def test_failed_extraction_clears_the_outline_of_the_previous_resume(
+    store: Store, tmp_path: Path, rec: Recorder, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store.save_outline(ResumeOutline(titles=["Old Title"]))
+    store.save_profile(Profile(email="me@a.com"))
+    only_markdown = FakeLLM(
+        {resume_import.MarkdownDoc: lambda s, u: resume_import.MarkdownDoc(markdown="# Jane Doe")}
+    )
+    client = make_client(store, tmp_path, rec, llm=only_markdown)
+    patch_pdf(monkeypatch, CONTACT_RESUME)
+
+    page = import_pdf(client).text
+
+    assert "Old Title" not in page  # 匯入頁不顯示舊履歷的輪廓
+    assert store.get_outline() == ResumeOutline(titles=["Old Title"])  # 還沒按儲存，不動
+
+    confirm(client, page)
+
+    assert store.get_outline() is None
+    assert store.get_profile() == Profile(email="me@a.com")
+    assert store.get_pending() is None
+
+
+def test_outline_and_dropped_values_are_escaped(
+    store: Store, tmp_path: Path, rec: Recorder, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    llm = facts_llm(
+        location='"><script>alert(7)</script>',
+        skills=["<script>alert(3)</script>", "<script>alert(4)</script>"],
+        titles=["<script>alert(8)</script>"],
+        target_roles=["<script>alert(6)</script>"],
+        summary="<script>alert(5)</script>",
+    )
+    client = make_client(store, tmp_path, rec, llm=llm)
+    lines = [
+        '"><script>alert(7)</script>',
+        "<script>alert(3)</script>",
+        "<script>alert(8)</script>",
+    ]
+    patch_pdf(monkeypatch, "\n".join(["Jane Doe", *lines]))
+
+    imported = import_pdf(client).text
+    confirm(client, imported)
+    for page in (imported, client.get("/resume").text):
+        assert "<script>alert" not in page
+        for number in (3, 5, 6, 7, 8):
+            assert f"&lt;script&gt;alert({number})" in page
+    assert "skills：&lt;script&gt;alert(4)" in import_pdf(client).text
 
 
 def test_resume_preview_renders_the_saved_resume(client: TestClient, store: Store) -> None:
@@ -1693,3 +2208,385 @@ def test_application_model_round_trips_through_the_store(store: Store) -> None:
     )
     store.save_application(item)
     assert store.get_application("a1") == item
+
+
+# ---- 跑一輪 ----
+
+RUN_OUTLINE = ResumeOutline(skills=["Python", "React"], target_roles=["Engineer"])
+
+
+def run_job(job_id: str, title: str, description: str, **overrides: object) -> Job:
+    fields: dict[str, object] = {
+        "id": job_id,
+        "source": "greenhouse",
+        "company": "Acme",
+        "title": title,
+        "location": "San Francisco, CA",
+        "url": f"https://example.com/{job_id}",
+        "description": description,
+    }
+    return Job.model_validate(fields | overrides)
+
+
+FITS = "We build with React and Python."
+RUN_JOBS = [
+    run_job("fit1", "Backend Engineer", FITS),
+    run_job("fit2", "Platform Engineer", FITS),
+    run_job("miss1", "Field Engineer", "Repair cooling equipment."),
+    run_job("miss2", "Support Engineer", "Answer phone calls."),
+    run_job("miss3", "Sales Engineer", "Visit customers."),
+]
+
+
+def run_fetcher(source: str, board: str) -> list[Job]:
+    """預設有 17 個看板；只讓 baseten 有職缺，數字才好算。"""
+    return list(RUN_JOBS) if board == "baseten" else []
+
+
+def inline(task: Callable[[], None]) -> None:
+    task()
+
+
+def ready_store(store: Store) -> Store:
+    store.save_resume(RESUME)
+    store.save_outline(RUN_OUTLINE)
+    return store
+
+
+def run_client(store: Store, tmp_path: Path, rec: Recorder, **options) -> TestClient:
+    options = {"fetcher": run_fetcher, "spawn": inline} | options
+    return make_client(ready_store(store), tmp_path, rec, **options)
+
+
+def blocked_block(html: str) -> str:
+    found = re.search(r'<details id="blocked">(.*?)</details>', html, re.S)
+    assert found, "結果頁沒有「看被擋掉的」"
+    return found[1]
+
+
+def test_home_offers_the_run_button_only_with_resume_and_outline(
+    client: TestClient, store: Store
+) -> None:
+    assert "找適合我的職缺" not in client.get("/").text
+    store.save_resume(RESUME)
+    assert "找適合我的職缺" not in client.get("/").text
+
+    store.save_outline(RUN_OUTLINE)
+    home = client.get("/").text
+    assert re.search(r'<form method="post" action="/run">\s*<button[^>]*>找適合我的職缺', home)
+    assert "看上一輪的結果" not in home
+
+
+def test_run_shows_passed_jobs_blocked_jobs_and_review_links(
+    store: Store, tmp_path: Path, rec: Recorder
+) -> None:
+    client = run_client(store, tmp_path, rec)
+
+    page = client.post("/run")
+
+    assert page.status_code == 200
+    assert str(page.url).endswith("/run")
+    summary = re.search(r'<div class="banner ok" id="run-done">(.*?)</div>', page.text, re.S)
+    assert summary and " ".join(summary[1].split()) == (
+        "看板抓回 5 則，符合條件 5 則，進粗篩 5 則，通過 2 則。"
+    )
+    assert "通過的職缺（2 則）" in page.text
+    apps = {a.job_id: a.id for a in store.list_applications()}
+    assert set(apps) == {"fit1", "fit2"}
+    for job_id in apps:
+        assert f'href="/applications/{apps[job_id]}"' in page.text
+    assert page.text.count("審查修改") == 2
+    assert "技能 4・資歷 4・領域 3" in page.text
+    assert "示範：職缺文字提到履歷的 2 項技能。" in page.text
+    assert "不會自動接受任何修改" in page.text
+
+    blocked = blocked_block(page.text)
+    matches = store.list_matches()
+    not_passed = [m for m in matches if not m.passed]
+    assert len(not_passed) == 3
+    assert "看被擋掉的（3 則）" in blocked
+    assert blocked.count('name="job_id"') == 3
+    assert blocked.count("針對這則改履歷") == 3
+    for title in ("Field Engineer", "Support Engineer", "Sales Engineer"):
+        assert title in blocked
+    assert "示範：職缺文字沒有提到履歷的任何技能。" in blocked
+    assert '<a href="/jobs">職缺清單</a>' in page.text
+
+
+def test_blocked_job_can_be_tailored_by_hand(store: Store, tmp_path: Path, rec: Recorder) -> None:
+    client = run_client(store, tmp_path, rec)
+    client.post("/run")
+
+    created = client.post("/applications", data={"job_id": "miss1"})
+
+    assert created.status_code == 200
+    assert {a.job_id for a in store.list_applications()} == {"fit1", "fit2", "miss1"}
+
+
+def test_passed_job_with_an_application_links_to_review_and_one_without_gets_a_button(
+    client: TestClient, store: Store
+) -> None:
+    store.upsert_jobs(RUN_JOBS[:2])
+    store.save_matches(
+        [
+            MatchScore(job_id=job_id, skills=4, level=4, domain=3, passed=True)
+            for job_id in ("fit1", "fit2")
+        ]
+    )
+    store.save_application(
+        Application(id="a1", job_id="fit1", status="tailored", created_at="2026-12-09T10:00:00")
+    )
+    pipeline.save_state(store, RunState(status="done", passed=2))
+
+    page = client.get("/run").text
+
+    assert 'href="/applications/a1"' in page
+    assert page.count("審查修改") == 1
+    assert 'name="job_id" value="fit2"' in page
+    assert 'name="job_id" value="fit1"' not in page
+
+
+def test_a_run_never_accepts_edits_or_renders_a_pdf(
+    store: Store, tmp_path: Path, rec: Recorder
+) -> None:
+    client = run_client(store, tmp_path, rec)
+    client.post("/run")
+
+    applications = store.list_applications()
+    edits = [edit for item in applications for edit in item.edits]
+    assert len(applications) == 2
+    assert {edit.status for edit in edits} == {"pending"}
+    assert {item.pdf_path for item in applications} == {None}
+    assert rec.renders == 0
+    assert rec.filled == []
+
+
+def test_run_uses_the_screening_model_for_scoring_and_the_writing_model_for_proposals(
+    store: Store, tmp_path: Path, rec: Recorder
+) -> None:
+    writer, screener = demo_llm(), demo_llm()
+    client = run_client(store, tmp_path, rec, llm=writer, screen_llm=screener)
+
+    client.post("/run")
+
+    assert {call[2] for call in screener.calls} == {RatingBatch}
+    assert {call[2] for call in writer.calls} == {Proposal}
+
+
+def test_screen_model_defaults_to_the_main_model(
+    store: Store, tmp_path: Path, rec: Recorder
+) -> None:
+    llm = demo_llm()
+    client = run_client(store, tmp_path, rec, llm=llm)
+
+    client.post("/run")
+
+    assert RatingBatch in {call[2] for call in llm.calls}
+
+
+def test_run_without_resume_or_outline_goes_back_to_the_resume_page(
+    store: Store, tmp_path: Path, rec: Recorder
+) -> None:
+    spawned: list[object] = []
+    client = make_client(store, tmp_path, rec, spawn=spawned.append)
+
+    nothing = client.post("/run")
+    store.save_resume(RESUME)
+    no_outline = client.post("/run")
+
+    for refused in (nothing, no_outline):
+        assert refused.status_code == 400
+        assert "請先上傳並儲存公版履歷" in refused.text
+        assert "步驟一：公版履歷" in refused.text
+    assert spawned == []
+    assert pipeline.load_state(store).status == "idle"
+
+
+def test_background_crash_leaves_a_failed_state_with_the_message(
+    store: Store, tmp_path: Path, rec: Recorder, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def explode(*args, **kwargs):
+        raise RuntimeError("boom")
+
+    def thread_dies_quietly(task: Callable[[], None]) -> None:
+        with contextlib.suppress(Exception):  # 真的執行緒出錯只會自己結束，不會通知請求
+            task()
+
+    monkeypatch.setattr(pipeline, "run_once", explode)
+    client = run_client(store, tmp_path, rec, spawn=thread_dies_quietly)
+
+    page = client.post("/run")
+
+    assert pipeline.load_state(store).status == "failed"
+    assert "執行中發生錯誤：boom" in page.text
+    assert "再試一次" in page.text
+    assert '<meta http-equiv="refresh"' not in page.text
+
+
+def test_second_run_is_not_started_while_one_is_running(
+    store: Store, tmp_path: Path, rec: Recorder
+) -> None:
+    spawned: list[object] = []
+    client = run_client(store, tmp_path, rec, spawn=spawned.append)
+    pipeline.save_state(store, RunState(status="running", stage="正在打分（共 4 則）"))
+
+    response = client.post("/run", follow_redirects=False)
+
+    assert (response.status_code, response.headers["location"]) == (303, "/run")
+    assert spawned == []
+
+
+def test_run_starts_in_the_background_and_the_page_refreshes_itself(
+    store: Store, tmp_path: Path, rec: Recorder
+) -> None:
+    spawned: list[Callable[[], None]] = []
+    client = run_client(store, tmp_path, rec, spawn=spawned.append)
+
+    response = client.post("/run", follow_redirects=False)
+    waiting = client.get("/run").text
+
+    assert (response.status_code, response.headers["location"]) == (303, "/run")
+    assert len(spawned) == 1
+    assert pipeline.load_state(store).status == "running"
+    assert '<meta http-equiv="refresh" content="2">' in waiting
+    assert "script" not in waiting.split("<main>")[1]
+
+    spawned[0]()
+    finished = client.get("/run").text
+    assert pipeline.load_state(store).status == "done"
+    assert '<meta http-equiv="refresh"' not in finished
+    assert "通過的職缺" in finished
+
+
+def test_running_page_shows_the_stage_and_the_numbers_known_so_far(
+    client: TestClient, store: Store
+) -> None:
+    state = RunState(status="running", stage="正在打分（共 4 則）", fetched=12, candidates=9)
+    pipeline.save_state(store, state)
+
+    page = client.get("/run").text
+
+    assert "正在打分（共 4 則）" in page
+    assert "看板抓回 12 則" in page
+    assert "符合條件 9 則" in page
+
+
+def test_a_running_state_left_by_a_closed_program_is_marked_failed_on_start(
+    store: Store, tmp_path: Path, rec: Recorder
+) -> None:
+    pipeline.save_state(store, RunState(status="running", stage="正在打分", fetched=3))
+
+    client = make_client(store, tmp_path, rec)
+
+    state = pipeline.load_state(store)
+    assert state.status == "failed"
+    assert state.error == "上次執行被中斷，請再按一次"
+    assert state.fetched == 3
+    page = client.get("/run").text
+    assert "上次執行被中斷，請再按一次" in page
+    assert "再試一次" in page
+
+
+def test_a_finished_state_is_left_alone_on_start(
+    store: Store, tmp_path: Path, rec: Recorder
+) -> None:
+    done = RunState(status="done", passed=2)
+    pipeline.save_state(store, done)
+
+    make_client(store, tmp_path, rec)
+
+    assert pipeline.load_state(store) == done
+
+
+def test_failed_run_shows_the_reason_and_a_retry_button(
+    store: Store, tmp_path: Path, rec: Recorder
+) -> None:
+    client = run_client(store, tmp_path, rec, fetcher=lambda source, board: [])
+
+    page = client.post("/run")
+
+    assert "沒有符合條件的職缺" in page.text
+    assert re.search(r'<form method="post" action="/run">\s*<button[^>]*>再試一次', page.text)
+
+
+def test_idle_run_page_explains_and_offers_the_start_button(client: TestClient) -> None:
+    page = client.get("/run").text
+
+    assert "依序抓看板職缺、粗篩、請模型打分" in page
+    assert re.search(r'<form method="post" action="/run">\s*<button[^>]*>找適合我的職缺', page)
+
+
+def test_home_links_to_the_last_round_once_it_is_done(
+    store: Store, tmp_path: Path, rec: Recorder
+) -> None:
+    client = run_client(store, tmp_path, rec)
+
+    client.post("/run")
+
+    assert 'href="/run">看上一輪的結果' in client.get("/").text
+
+
+def test_run_without_a_last_fetch_asks_for_sponsorship(
+    store: Store, tmp_path: Path, rec: Recorder, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen: list[dict] = []
+
+    def capture(store, **kwargs):
+        seen.append(kwargs["settings"])
+        return RunState(status="done")
+
+    monkeypatch.setattr(pipeline, "run_once", capture)
+    client = run_client(store, tmp_path, rec)
+
+    client.post("/run")
+
+    assert seen == [
+        {
+            "boards": "\n".join(f"{s}:{b}" for s, b in DEFAULT_BOARDS),
+            "california": True,
+            "remote": True,
+            "sponsorship": True,
+        }
+    ]
+
+
+def test_run_reuses_the_settings_of_the_last_fetch_including_an_unticked_box(
+    store: Store, tmp_path: Path, rec: Recorder, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen: list[dict] = []
+    monkeypatch.setattr(
+        pipeline, "run_once", lambda store, **kwargs: seen.append(kwargs["settings"])
+    )
+    client = run_client(store, tmp_path, rec)
+    client.post(
+        "/jobs/fetch",
+        data={"boards": "lever:acme", "california": "on", "remote": "on", "keyword": "x"},
+    )
+
+    client.post("/run")
+
+    assert seen == [
+        {"boards": "lever:acme", "california": True, "remote": True, "sponsorship": False}
+    ]
+
+
+def test_texts_from_jobs_and_the_model_are_escaped_on_the_run_page(
+    store: Store, tmp_path: Path, rec: Recorder
+) -> None:
+    risky = run_job("evil", "<script>alert(1)</script> Engineer", FITS, company="<b>Evil</b>")
+    client = run_client(store, tmp_path, rec, fetcher=lambda source, board: [risky])
+    client.post("/run")
+    store.save_matches(
+        [
+            m.model_copy(update={"reason": "<img src=x onerror=alert(2)>", "gap": "<i>gap</i>"})
+            for m in store.list_matches()
+        ]
+    )
+
+    page = client.get("/run").text
+
+    assert "<script>alert(1)" not in page
+    assert "&lt;script&gt;alert(1)" in page
+    assert "<b>Evil" not in page and "&lt;b&gt;Evil" in page
+    assert "<img src=x" not in page and "&lt;img src=x" in page
+    assert "<i>gap" not in page and "&lt;i&gt;gap" in page

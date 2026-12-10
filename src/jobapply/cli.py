@@ -27,13 +27,14 @@ def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     try:
         llm = get_llm(args.llm)
+        screen_llm = get_llm(args.llm, "screen")
     except LLMError as exc:
         print(f"無法啟動：{exc}", file=sys.stderr)
         return 2
     args.data.mkdir(parents=True, exist_ok=True)
     store = Store(args.data / "jobapply.db")
     try:
-        app = create_app(store, llm, args.data)
+        app = create_app(store, llm, args.data, screen_llm=screen_llm)
         print(f"http://{HOST}:{args.port}")
         uvicorn.run(app, host=HOST, port=args.port)
     finally:

@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Concatenate
 
 from jobapply.fill import Profile
-from jobapply.models import Application, Job
+from jobapply.models import Application, Job, MatchScore, Pending, ResumeOutline
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS resume (
@@ -26,6 +26,10 @@ CREATE TABLE IF NOT EXISTS jobs (
 CREATE TABLE IF NOT EXISTS applications (
     id TEXT PRIMARY KEY,
     created_at TEXT NOT NULL,
+    data TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS matches (
+    job_id TEXT PRIMARY KEY,
     data TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -101,6 +105,25 @@ class Store:
         return None if row is None else Job.model_validate_json(row[0])
 
     @_locked
+    def save_matches(self, scores: list[MatchScore]) -> None:
+        with self._conn:
+            self._conn.executemany(
+                "INSERT INTO matches (job_id, data) VALUES (?, ?) "
+                "ON CONFLICT(job_id) DO UPDATE SET data = excluded.data",
+                [(score.job_id, score.model_dump_json()) for score in scores],
+            )
+
+    @_locked
+    def list_matches(self) -> list[MatchScore]:
+        rows = self._conn.execute("SELECT data FROM matches ORDER BY rowid").fetchall()
+        return [MatchScore.model_validate_json(row[0]) for row in rows]
+
+    @_locked
+    def clear_matches(self) -> None:
+        with self._conn:
+            self._conn.execute("DELETE FROM matches")
+
+    @_locked
     def save_application(self, app: Application) -> None:
         with self._conn:
             self._conn.execute(
@@ -135,6 +158,30 @@ class Store:
     def get_meta(self, key: str) -> str | None:
         row = self._conn.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
         return None if row is None else row[0]
+
+    def save_outline(self, outline: ResumeOutline) -> None:
+        self.set_meta("resume_outline", outline.model_dump_json())
+
+    def get_outline(self) -> ResumeOutline | None:
+        raw = self.get_meta("resume_outline")
+        return None if raw is None else ResumeOutline.model_validate_json(raw)
+
+    @_locked
+    def clear_outline(self) -> None:
+        with self._conn:
+            self._conn.execute("DELETE FROM meta WHERE key = 'resume_outline'")
+
+    def save_pending(self, pending: Pending) -> None:
+        self.set_meta("pending_extract", pending.model_dump_json())
+
+    def get_pending(self) -> Pending | None:
+        raw = self.get_meta("pending_extract")
+        return None if raw is None else Pending.model_validate_json(raw)
+
+    @_locked
+    def clear_pending(self) -> None:
+        with self._conn:
+            self._conn.execute("DELETE FROM meta WHERE key = 'pending_extract'")
 
     @_locked
     def close(self) -> None:

@@ -5,13 +5,17 @@ AnthropicLLM 這一輪沒有金鑰可以實跑，只用注入的假 client 測�
 
 import json
 import os
+import re
 import shutil
 import subprocess
 from collections.abc import Callable
-from typing import Protocol
+from typing import Literal, Protocol
 
 import anthropic
 from pydantic import BaseModel, ValidationError
+
+_SITES = ("linkedin.com", "github.com")
+_DEMO_SKILLS = ("Python", "React", "TypeScript", "FastAPI", "SQL")
 
 
 class LLMError(Exception):
@@ -147,10 +151,17 @@ class AnthropicLLM:
         return response.parsed_output
 
 
-def get_llm(name: str | None = None) -> LLM:
+_MODELS = {
+    "api": {"write": "claude-sonnet-5-5", "screen": "claude-haiku-5-5"},
+    "cli": {"write": "sonnet", "screen": "haiku"},
+}
+_MODEL_ENV = {"write": "JOBAPPLY_MODEL", "screen": "JOBAPPLY_SCREEN_MODEL"}
+
+
+def get_llm(name: str | None = None, role: Literal["write", "screen"] = "write") -> LLM:
+    """write 產生修改提案與整理履歷；screen 逐則打分，用比較便宜的模型。"""
     name = name or os.environ.get("JOBAPPLY_LLM") or "auto"
-    model = os.environ.get("JOBAPPLY_MODEL")
-    options = {"model": model} if model else {}
+    model = os.environ.get(_MODEL_ENV[role])
     if name == "auto":
         if os.environ.get("ANTHROPIC_API_KEY"):
             name = "api"
@@ -164,14 +175,16 @@ def get_llm(name: str | None = None) -> LLM:
     if name == "fake":
         return demo_llm()
     if name == "cli":
-        return ClaudeCliLLM(**options)
+        return ClaudeCliLLM(model=model or _MODELS["cli"][role])
     if name == "api":
-        return AnthropicLLM(**options)
+        return AnthropicLLM(model=model or _MODELS["api"][role])
     raise LLMError(f"不認得的模型後端：{name}（可用：auto、cli、api、fake）")
 
 
 def demo_llm() -> FakeLLM:
     """不用模型也能走完整個流程的固定行為。"""
+    from jobapply.match import Rating, RatingBatch
+    from jobapply.outline import ResumeFacts
     from jobapply.resume_import import MarkdownDoc
     from jobapply.tailor import Proposal, ProposedEdit
 
@@ -222,4 +235,56 @@ def demo_llm() -> FakeLLM:
             )
         return Proposal(edits=edits)
 
-    return FakeLLM({MarkdownDoc: import_md, Proposal: propose})
+    def extract_facts(system: str, user: str) -> ResumeFacts:
+        lines = [line.strip("# ").strip() for line in user.splitlines() if line.strip()]
+        name = lines[0].split() if lines else []
+        email = re.search(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+", user)
+        phone = re.search(r"(?:\+\d{1,2}[\s.-])?\(?\d{3}\)?[\s.-]\d{3}[\s.-]\d{4}", user)
+        words = [word.strip(",;|()") for word in user.split()]
+        link = {site: next((w for w in words if site in w), "") for site in _SITES}
+        lowered = user.lower()
+        return ResumeFacts(
+            first_name=name[0] if name else "",
+            last_name=name[-1] if len(name) > 1 else "",
+            email=email[0] if email else "",
+            phone=phone[0] if phone else "",
+            linkedin=link["linkedin.com"],
+            github=link["github.com"],
+            website="",
+            location="",
+            titles=[],
+            seniority="mid",
+            years=None,
+            skills=[skill for skill in _DEMO_SKILLS if skill.lower() in lowered],
+            domains=["Web applications"],
+            target_roles=["Software Engineer", "Full-Stack Engineer", "Solutions Engineer"],
+            summary="Engineer with hands-on experience in the skills listed on the resume.",
+        )
+
+    def rate_jobs(system: str, user: str) -> RatingBatch:
+        outline_json, _, listing = user.removeprefix("RESUME OUTLINE:\n").partition("\n\nJOBS:\n")
+        skills = [skill.lower() for skill in json.loads(outline_json)["skills"]]
+        ratings = []
+        for block in re.split(r"^--- job_id: ", listing, flags=re.MULTILINE)[1:]:
+            job_id, _, text = block.partition("\n")
+            hits = sum(1 for skill in skills if skill in text.lower())
+            ratings.append(
+                Rating(
+                    job_id=job_id,
+                    skills=min(5, 2 * hits),
+                    level=4 if hits else 1,
+                    domain=3 if hits else 1,
+                    reason=f"示範：職缺文字提到履歷的 {hits} 項技能。",
+                    gap="" if hits else "示範：職缺文字沒有提到履歷的任何技能。",
+                )
+            )
+        return RatingBatch(ratings=ratings)
+
+    return FakeLLM(
+        {
+            MarkdownDoc: import_md,
+            Proposal: propose,
+            ResumeFacts: extract_facts,
+            RatingBatch: rate_jobs,
+        }
+    )

@@ -1,4 +1,33 @@
 {% extends "base.html" %}
+{% macro profile_fields(profile) %}
+<div class="grid">
+  <label>名 <input type="text" name="first_name" value="{{ profile.first_name }}"></label>
+  <label>姓 <input type="text" name="last_name" value="{{ profile.last_name }}"></label>
+  <label>Email <input type="text" name="email" value="{{ profile.email }}"></label>
+  <label>電話 <input type="text" name="phone" value="{{ profile.phone }}"></label>
+  <label>LinkedIn <input type="text" name="linkedin" value="{{ profile.linkedin }}"></label>
+  <label>GitHub <input type="text" name="github" value="{{ profile.github }}"></label>
+  <label>個人網站 <input type="text" name="website" value="{{ profile.website }}"></label>
+  <label>所在地 <input type="text" name="location" value="{{ profile.location }}"></label>
+</div>
+{% endmacro %}
+{% macro outline_block(outline) %}
+{% if outline %}
+<h3>履歷輪廓</h3>
+<dl class="outline">
+  <dt>職稱</dt><dd>{{ outline.titles|join("、") or "（沒有）" }}</dd>
+  <dt>資歷</dt><dd>{{ outline.seniority }}{% if outline.years is not none %}，約 {{ outline.years }} 年{% endif %}</dd>
+  <dt>技能</dt><dd>{{ outline.skills|join("、") or "（沒有）" }}</dd>
+  <dt>適合投的職務</dt><dd>{{ outline.target_roles|join("、") or "（沒有）" }}</dd>
+  <dt>摘要</dt><dd>{{ outline.summary or "（沒有）" }}</dd>
+</dl>
+{% endif %}
+{% endmacro %}
+{% macro markdown_fields(markdown) %}
+<textarea name="markdown" rows="24" spellcheck="false"
+          placeholder="# 你的姓名&#10;&#10;## 經歷">{{ markdown }}</textarea>
+<p><button class="button primary" type="submit">儲存公版履歷</button></p>
+{% endmacro %}
 {% block content %}
 <h1>步驟一：公版履歷</h1>
 <section class="card">
@@ -31,14 +60,50 @@
 </div>
 {% endif %}
 
+{% if extract_failed %}
+<div class="banner warn"><p>沒能自動抽出基本資料；請在下面自己填，再按「儲存公版履歷」</p></div>
+{% endif %}
+{% if dropped %}
+<div class="banner warn">
+  <p>以下的值在履歷原文找不到，沒有採用：</p>
+  <ul>{% for item in dropped %}<li>{{ item }}</li>{% endfor %}</ul>
+</div>
+{% endif %}
+
+{% if import_id %}
+<form method="post" action="/resume">
+  <input type="hidden" name="import_id" value="{{ import_id }}">
+  <section class="card" id="profile">
+    <h2>請確認基本資料（之後會填進申請表）</h2>
+    <p class="muted">這些是從履歷自動抽出來的，請看一眼有沒有抽錯。</p>
+    {{ profile_fields(profile) }}
+    {{ outline_block(outline) }}
+  </section>
+
+  <section class="card">
+    <h2>履歷內容（Markdown）</h2>
+    {{ markdown_fields(markdown) }}
+  </section>
+</form>
+{% else %}
+<section class="card" id="profile">
+  <h2>基本資料</h2>
+  <p class="muted">會用在步驟五填申請表。請檢查、需要的話直接修改。</p>
+  <form method="post" action="/profile">
+    <input type="hidden" name="next" value="/resume">
+    {{ profile_fields(profile) }}
+    <button class="button secondary" type="submit">儲存基本資料</button>
+  </form>
+  {{ outline_block(outline) }}
+</section>
+
 <section class="card">
   <h2>履歷內容（Markdown）</h2>
   <form method="post" action="/resume">
-    <textarea name="markdown" rows="24" spellcheck="false"
-              placeholder="# 你的姓名&#10;&#10;## 經歷">{{ markdown }}</textarea>
-    <p><button class="button primary" type="submit">儲存公版履歷</button></p>
+    {{ markdown_fields(markdown) }}
   </form>
 </section>
+{% endif %}
 {% if has_resume %}
 <section class="card">
   <h2>排版預覽</h2>

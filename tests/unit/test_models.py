@@ -1,7 +1,7 @@
 import pytest
 from pydantic import ValidationError
 
-from jobapply.models import Application, Edit, Job
+from jobapply.models import Application, Edit, Job, MatchScore, ResumeOutline, RunState
 
 
 def make_job(**overrides: object) -> Job:
@@ -25,6 +25,50 @@ def make_edit(**overrides: object) -> Edit:
     }
     fields.update(overrides)
     return Edit.model_validate(fields)
+
+
+def test_resume_outline_defaults_are_empty_and_unshared() -> None:
+    first, second = ResumeOutline(), ResumeOutline()
+    assert (first.seniority, first.years, first.summary) == ("unknown", None, "")
+    first.skills.append("Python")
+    assert second.skills == []
+
+
+def test_resume_outline_rejects_unknown_seniority() -> None:
+    with pytest.raises(ValidationError):
+        ResumeOutline.model_validate({"seniority": "wizard"})
+
+
+def test_match_score_defaults_and_total() -> None:
+    score = MatchScore(job_id="j1", skills=1, level=2, domain=3)
+    assert (score.reason, score.gap, score.passed, score.scored_at) == ("", "", False, "")
+    assert score.total == 6
+
+
+@pytest.mark.parametrize("field", ["skills", "level", "domain"])
+@pytest.mark.parametrize("value", [-1, 6])
+def test_match_score_rejects_out_of_range(field: str, value: int) -> None:
+    fields = {"job_id": "j1", "skills": 0, "level": 0, "domain": 0, field: value}
+    with pytest.raises(ValidationError):
+        MatchScore.model_validate(fields)
+
+
+def test_run_state_defaults_are_idle_and_unshared() -> None:
+    first, second = RunState(), RunState()
+    assert first.status == "idle"
+    assert (first.stage, first.started_at, first.finished_at, first.error) == ("", "", "", "")
+    assert (first.fetched, first.candidates, first.shortlisted) == (0, 0, 0)
+    assert (first.scored, first.passed) == (0, 0)
+    first.tailored.append("a1")
+    first.failures.append("boom")
+    assert (second.tailored, second.failures) == ([], [])
+
+
+def test_run_state_round_trips_through_json_and_rejects_unknown_status() -> None:
+    state = RunState(status="done", passed=2, tailored=["a1", "a2"], failures=["x"])
+    assert RunState.model_validate_json(state.model_dump_json()) == state
+    with pytest.raises(ValidationError):
+        RunState.model_validate({"status": "paused"})
 
 
 def test_job_defaults() -> None:

@@ -2,7 +2,9 @@
 
 from typing import Any, Literal, Self
 
-from pydantic import BaseModel, model_validator
+from pydantic import BaseModel, Field, model_validator
+
+from jobapply.fill import Profile
 
 
 class Bullet(BaseModel):
@@ -30,6 +32,33 @@ class Resume(BaseModel):
     sections: list[Section] = []
 
 
+class ResumeOutline(BaseModel):
+    titles: list[str] = []
+    seniority: Literal["intern", "junior", "mid", "senior", "lead", "unknown"] = "unknown"
+    years: int | None = None
+    skills: list[str] = []
+    domains: list[str] = []
+    target_roles: list[str] = []
+    summary: str = ""
+
+
+class Extracted(BaseModel):
+    """從履歷文字抽出的結果。"""
+
+    profile: Profile
+    outline: ResumeOutline
+    dropped: list[str] = []  # 被丟掉的值，寫成「欄位：值」
+
+
+class Pending(BaseModel):
+    """一次匯入的暫存：按「儲存公版履歷」時，表單帶的 import_id 對得上才套用。"""
+
+    import_id: str
+    outline: ResumeOutline | None = None  # None 表示這次抽取失敗
+    source_pdf: str
+    source_name: str
+
+
 class Job(BaseModel):
     id: str
     source: Literal["greenhouse", "lever", "ashby", "manual"]
@@ -54,6 +83,40 @@ class Job(BaseModel):
         ):
             raise ValueError("salary_min 不能大於 salary_max")
         return self
+
+
+class MatchScore(BaseModel):
+    """履歷輪廓與一則職缺的相符程度。passed 由 match.passes 算，不採用模型的說法。"""
+
+    job_id: str
+    skills: int = Field(ge=0, le=5)  # 技能重疊
+    level: int = Field(ge=0, le=5)  # 資歷層級相符
+    domain: int = Field(ge=0, le=5)  # 領域或工作內容相近
+    reason: str = ""  # 一句：符合什麼
+    gap: str = ""  # 一句：差在哪
+    passed: bool = False
+    scored_at: str = ""
+
+    @property
+    def total(self) -> int:
+        return self.skills + self.level + self.domain
+
+
+class RunState(BaseModel):
+    """「跑一輪」的進度與結果；存在 meta 的 last_run。"""
+
+    status: Literal["idle", "running", "done", "failed"] = "idle"
+    stage: str = ""  # 給人看的目前階段
+    started_at: str = ""
+    finished_at: str = ""
+    fetched: int = 0  # 看板抓回幾則
+    candidates: int = 0  # 符合地點與簽證條件、進粗篩的幾則
+    shortlisted: int = 0
+    scored: int = 0
+    passed: int = 0
+    tailored: list[str] = []  # 這一輪新建的申請 id，照分數高到低
+    failures: list[str] = []  # 看板失敗、某則產生提案失敗的說明
+    error: str = ""  # status 是 failed 時給人看的原因
 
 
 class Edit(BaseModel):

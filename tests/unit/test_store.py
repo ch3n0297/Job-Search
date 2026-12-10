@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 
 from jobapply.fill import Profile
-from jobapply.models import Application, Edit, Job
+from jobapply.models import Application, Edit, Job, MatchScore, Pending, ResumeOutline
 from jobapply.store import Store
 
 
@@ -24,6 +24,61 @@ def make_app(app_id: str, created_at: str, status: str = "draft") -> Application
     return Application.model_validate(
         {"id": app_id, "job_id": "j1", "created_at": created_at, "status": status}
     )
+
+
+def make_match(job_id: str, skills: int = 3) -> MatchScore:
+    return MatchScore(
+        job_id=job_id, skills=skills, level=3, domain=3, reason="fits", passed=True, scored_at="t"
+    )
+
+
+def test_matches_saved_listed_overwritten_by_job_id_and_cleared(store: Store) -> None:
+    assert store.list_matches() == []
+
+    store.save_matches([make_match("a"), make_match("b")])
+    store.save_matches([make_match("a", skills=5)])
+
+    assert store.list_matches() == [make_match("a", skills=5), make_match("b")]
+
+    store.clear_matches()
+
+    assert store.list_matches() == []
+
+
+def test_outline_can_be_cleared(store: Store) -> None:
+    store.save_outline(ResumeOutline(titles=["Engineer"]))
+
+    store.clear_outline()
+
+    assert store.get_outline() is None
+
+
+def test_outline_missing_then_saved_and_overwritten(store: Store) -> None:
+    assert store.get_outline() is None
+    store.save_outline(ResumeOutline(skills=["Python"], seniority="senior", years=7))
+    assert store.get_outline() == ResumeOutline(skills=["Python"], seniority="senior", years=7)
+    store.save_outline(ResumeOutline(summary="new"))
+    assert store.get_outline() == ResumeOutline(summary="new")
+
+
+def test_pending_import_saved_read_and_cleared(store: Store) -> None:
+    assert store.get_pending() is None
+    first = Pending(
+        import_id="abc",
+        outline=ResumeOutline(skills=["Python"]),
+        source_pdf="uploads/a.pdf",
+        source_name="a.pdf",
+    )
+    store.save_pending(first)
+    assert store.get_pending() == first
+    failed = Pending(import_id="def", source_pdf="uploads/b.pdf", source_name="b.pdf")  # 抽取失敗
+    store.save_pending(failed)
+    assert store.get_pending() == failed
+    assert failed.outline is None
+
+    store.clear_pending()
+
+    assert store.get_pending() is None
 
 
 def test_resume_missing_then_overwritten(store: Store) -> None:

@@ -4,7 +4,6 @@ from pathlib import Path
 import httpx
 import pytest
 
-from jobapply.boards import DEFAULT_BOARDS, parse_boards
 from jobapply.jobs import (
     JobSourceError,
     detect_sponsorship,
@@ -128,6 +127,140 @@ def test_fetch_skips_posting_without_title(source: str) -> None:
     titles = [j.title for j in fetch(source, "b", client_for(source))]
     assert titles  # 其他職缺照常回來
     assert all(titles)
+
+
+def client_with(source: str, items: list[dict[str, object]]) -> httpx.Client:
+    body = items if source == "lever" else {"jobs": items}
+    return httpx.Client(transport=httpx.MockTransport(lambda r: httpx.Response(200, json=body)))
+
+
+def gh_item(id_: int, **kw: object) -> dict[str, object]:
+    item: dict[str, object] = {
+        "id": id_,
+        "title": f"T{id_}",
+        "company_name": "Acme",
+        "location": {"name": "Remote"},
+        "absolute_url": f"https://e.com/{id_}",
+        "content": "body",
+    }
+    item.update(kw)
+    return item
+
+
+def lever_item(id_: str, **kw: object) -> dict[str, object]:
+    item: dict[str, object] = {
+        "id": id_,
+        "text": f"T{id_}",
+        "categories": {"location": "Palo Alto, CA"},
+        "hostedUrl": "https://e.com/h",
+        "applyUrl": "https://e.com/a",
+        "descriptionPlain": "desc",
+        "additionalPlain": "more",
+        "workplaceType": "onsite",
+        "lists": [{"text": "Resp", "content": "<li>Ship</li>"}],
+    }
+    item.update(kw)
+    return item
+
+
+def ashby_item(id_: str, **kw: object) -> dict[str, object]:
+    item: dict[str, object] = {
+        "id": id_,
+        "title": f"T{id_}",
+        "location": "Berlin",
+        "jobUrl": "https://e.com/j",
+        "applyUrl": "https://e.com/a",
+        "descriptionPlain": "desc",
+        "isRemote": False,
+    }
+    item.update(kw)
+    return item
+
+
+@pytest.mark.parametrize("location", [{"name": None}, None], ids=["name-null", "location-null"])
+def test_fetch_greenhouse_null_location_keeps_posting(location: object) -> None:
+    items = [gh_item(1, location=location), gh_item(2)]
+    jobs = fetch("greenhouse", "acme", client_with("greenhouse", items))
+    assert [j.title for j in jobs] == ["T1", "T2"]
+    assert jobs[0].location == ""
+    assert jobs[0].remote is False
+
+
+def test_fetch_greenhouse_null_content_and_url() -> None:
+    items = [gh_item(1, content=None, absolute_url=None)]
+    jobs = fetch("greenhouse", "acme", client_with("greenhouse", items))
+    assert len(jobs) == 1
+    assert jobs[0].description == ""
+    assert jobs[0].url == ""
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"categories": {"location": None}},
+        {"workplaceType": None},
+        {"hostedUrl": None},
+        {"applyUrl": None},
+        {"descriptionPlain": None},
+        {"additionalPlain": None},
+        {"lists": [{"text": None, "content": "<li>Ship</li>"}]},
+        {"lists": [{"text": "Resp", "content": None}]},
+    ],
+    ids=[
+        "location",
+        "workplaceType",
+        "hostedUrl",
+        "applyUrl",
+        "descriptionPlain",
+        "additionalPlain",
+        "lists-text",
+        "lists-content",
+    ],
+)
+def test_fetch_lever_null_optional_field_keeps_posting(override: dict[str, object]) -> None:
+    jobs = fetch("lever", "widget", client_with("lever", [lever_item("a", **override)]))
+    assert [j.title for j in jobs] == ["Ta"]
+
+
+@pytest.mark.parametrize("field", ["location", "descriptionPlain", "jobUrl", "applyUrl"])
+def test_fetch_ashby_null_optional_field_keeps_posting(field: str) -> None:
+    jobs = fetch("ashby", "gizmo", client_with("ashby", [ashby_item("a", **{field: None})]))
+    assert [j.title for j in jobs] == ["Ta"]
+
+
+@pytest.mark.parametrize(
+    ("source", "bad", "good"),
+    [
+        ("greenhouse", gh_item(1, title=None), gh_item(2)),
+        ("lever", lever_item("a", text=None), lever_item("b")),
+        ("ashby", ashby_item("a", title=None), ashby_item("b")),
+    ],
+)
+def test_fetch_skips_posting_with_null_title(
+    source: str, bad: dict[str, object], good: dict[str, object]
+) -> None:
+    jobs = fetch(source, "b", client_with(source, [bad, good]))
+    assert len(jobs) == 1
+    assert jobs[0].title in {"T2", "Tb"}
+
+
+@pytest.mark.parametrize(
+    ("source", "make", "good_id"),
+    [("greenhouse", gh_item, 2), ("lever", lever_item, "b"), ("ashby", ashby_item, "b")],
+)
+@pytest.mark.parametrize("missing", [False, True], ids=["id-null", "id-missing"])
+def test_fetch_skips_posting_with_null_or_missing_id(
+    source: str, make: object, good_id: object, missing: bool
+) -> None:
+    bad = make("a" if source != "greenhouse" else 1)  # type: ignore[operator]
+    if missing:
+        del bad["id"]
+    else:
+        bad["id"] = None
+    good = make(good_id)  # type: ignore[operator]
+    jobs = fetch(source, "b", client_with(source, [bad, good]))
+    assert len(jobs) == 1
+    assert "None" not in jobs[0].id
 
 
 def test_fetch_without_client_opens_and_closes_its_own(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -316,23 +449,3 @@ def test_filter_jobs() -> None:
     assert ids(filter_jobs(jobs, california=False)) == ["ca", "ny", "rem", "de", "nosp"]
     assert ids(filter_jobs(jobs, need_sponsorship=True)) == ["ca", "rem"]
     assert ids(filter_jobs(jobs, keyword="BACKEND")) == ["ca"]
-
-
-# --- boards ---
-
-
-def test_default_boards_are_valid_pairs() -> None:
-    assert len(DEFAULT_BOARDS) == 17
-    assert ("ashby", "baseten") in DEFAULT_BOARDS
-    assert all(s in {"greenhouse", "lever", "ashby"} and b for s, b in DEFAULT_BOARDS)
-
-
-def test_parse_boards() -> None:
-    text = "# comment\n\nashby:baseten\n  lever : zoox \n"
-    assert parse_boards(text) == [("ashby", "baseten"), ("lever", "zoox")]
-
-
-@pytest.mark.parametrize("bad", ["ashby", "ashby:", ":x"])
-def test_parse_boards_bad_line_names_line_number(bad: str) -> None:
-    with pytest.raises(ValueError, match="第 3 行"):
-        parse_boards(f"ashby:ok\n# c\n{bad}\n")

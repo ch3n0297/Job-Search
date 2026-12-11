@@ -1,0 +1,87 @@
+{% extends "base.html" %}
+{% block content %}
+<h1>公司名單</h1>
+<p>啟用 {{ enabled_count }} 家／共 {{ total }} 家</p>
+<p class="muted">「更新職缺」和「找適合我的職缺」都只會抓啟用的公司。</p>
+
+<form class="filters" method="get" action="/companies">
+  <label>搜尋
+    <input type="text" name="q" value="{{ q }}" placeholder="名稱、代號或標籤">
+  </label>
+  <label>狀態
+    <select name="only">
+      {% for value, text in [("", "全部"), ("enabled", "只看啟用"), ("disabled", "只看停用")] %}
+      <option value="{{ value }}" {{ 'selected' if value == only }}>{{ text }}</option>
+      {% endfor %}
+    </select>
+  </label>
+  <button class="button primary small" type="submit">套用</button>
+  <a href="/companies">清除條件</a>
+</form>
+
+{% if companies %}
+<div class="actions">
+  {% for value, text in [("0", "停用"), ("1", "啟用")] %}
+  <form method="post" action="/companies/bulk">
+    <input type="hidden" name="q" value="{{ q }}">
+    <input type="hidden" name="only" value="{{ only }}">
+    <input type="hidden" name="enabled" value="{{ value }}">
+    <button class="button secondary small" type="submit">把這 {{ companies|length }} 家全部{{ text }}</button>
+  </form>
+  {% endfor %}
+</div>
+<table class="companies">
+  <thead>
+    <tr><th>名稱</th><th>來源:代號</th><th>標籤</th><th>上次更新</th><th>上次則數</th><th>上次失敗原因</th><th></th></tr>
+  </thead>
+  <tbody>
+  {% for company in companies %}
+  <tr>
+    <td>{{ company.name }}</td>
+    <td>{{ company.source }}:{{ company.board }}</td>
+    <td>{{ company.tags|join("、") or "—" }}</td>
+    <td>{{ company.fetched_at.replace("T", " ") if company.fetched_at else "還沒抓過" }}</td>
+    <td>{{ company.job_count if company.job_count is not none else "—" }}</td>
+    <td>{{ company.last_error or "—" }}</td>
+    <td>
+      <form method="post" action="/companies/toggle">
+        <input type="hidden" name="source" value="{{ company.source }}">
+        <input type="hidden" name="board" value="{{ company.board }}">
+        <input type="hidden" name="enabled" value="{{ '0' if company.enabled else '1' }}">
+        <input type="hidden" name="q" value="{{ q }}">
+        <input type="hidden" name="only" value="{{ only }}">
+        <button class="button secondary small" type="submit">{{ "停用" if company.enabled else "啟用" }}</button>
+      </form>
+    </td>
+  </tr>
+  {% endfor %}
+  </tbody>
+</table>
+{% else %}
+<p class="muted">沒有符合條件的公司。</p>
+{% endif %}
+
+<section class="card">
+  <h2>新增公司</h2>
+  <p class="muted">新增後按「更新職缺」，抓不到的會在「上次失敗原因」看到。</p>
+  <form method="post" action="/companies">
+    <label>徵才系統
+      <select name="source">
+        {% for value in ("greenhouse", "lever", "ashby") %}
+        <option value="{{ value }}" {{ 'selected' if value == form.source }}>{{ value }}</option>
+        {% endfor %}
+      </select>
+    </label>
+    <label>代號（只能用英數、點、底線、連字號）
+      <input type="text" name="board" value="{{ form.board }}">
+    </label>
+    <label>名稱（不填就用代號）
+      <input type="text" name="name" value="{{ form.name }}">
+    </label>
+    <label>標籤（用逗號分隔）
+      <input type="text" name="tags" value="{{ form.tags }}">
+    </label>
+    <button class="button primary" type="submit">新增公司</button>
+  </form>
+</section>
+{% endblock %}

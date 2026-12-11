@@ -1,0 +1,253 @@
+@import "tailwindcss" source(none);
+@source "../src/jobapply/web/templates";
+@source "../src/jobapply/web/static";
+@source not "../src/jobapply/web/static/app.css";
+@source not "../src/jobapply/web/static/vendor";
+@plugin "./daisyui.mjs" {
+  themes: silk --default, dim --prefersdark;
+  exclude: steps;
+}
+
+/* 共用基礎：字體、標題、卡片、可展開區塊。元素選擇器的規則沒有放進 @layer，
+   所以比工具 class 優先；要蓋掉它們的地方用 ! 前綴（例如 !m-0） */
+body {
+  color: var(--color-base-content);
+  font-family: system-ui, -apple-system, "Segoe UI", "PingFang TC", "Noto Sans TC",
+    "Microsoft JhengHei", sans-serif;
+  line-height: 1.6;
+}
+h1 { font-size: 1.6rem; margin: 24px 0 12px; }
+h2 { font-size: 1.25rem; margin: 32px 0 12px; }
+.card {
+  border: 1px solid var(--color-base-300); border-radius: 8px;
+  padding: 16px 20px; margin: 16px 0;
+}
+details { margin: 16px 0; }
+details > summary { cursor: pointer; font-weight: 700; padding: 4px 0; }
+/* 表單裡的標籤一個一行；放在 base 層，要並排的地方用 flex 之類的工具 class 就能蓋掉 */
+@layer base { label { display: block; margin: .5rem 0; } }
+
+/* 主內容區：測試與腳本依賴它是沒有屬性的 <main>，所以寬度寫在這裡 */
+main { max-width: 72rem; margin: 0 auto; padding: 1rem 1.5rem; }
+
+/* 提示橫幅：圓角、左邊色條、淡底色；顏色跟著主題 */
+.banner {
+  --banner: var(--color-info);
+  border-left: 4px solid var(--banner); border-radius: var(--radius-field, .5rem);
+  background: color-mix(in oklab, var(--banner) 14%, var(--color-base-100));
+  padding: .625rem 1rem; margin: .75rem 0;
+}
+.banner.ok { --banner: var(--color-success); }
+.banner.warn { --banner: var(--color-warning); }
+.banner.error { --banner: var(--color-error); }
+.banner p { margin: 0; }
+.banner p + p, .banner p + ul { margin-top: .25rem; }
+.banner ul { margin: .25rem 0; padding-left: 1.25rem; }
+.banner a { margin-left: .5em; text-decoration: underline; font-weight: 600; }
+
+/* 履歷頁：拖放區、輪廓、排版預覽 */
+.dropzone {
+  border: 2px dashed color-mix(in oklab, var(--color-base-content) 30%, transparent);
+  border-radius: var(--radius-box, .75rem); padding: 1.25rem; margin: .75rem 0; text-align: center;
+  transition: border-color .2s, background-color .2s;
+}
+.dropzone.dragover {
+  border-color: var(--color-primary);
+  background: color-mix(in oklab, var(--color-primary) 10%, var(--color-base-100));
+}
+.dropzone label { cursor: pointer; color: var(--color-primary); font-weight: 600; }
+.dropzone p { margin: .25rem 0 0; min-height: 1.6em; }
+dl.outline { outline: none; margin: .5rem 0; }
+dl.outline dt { color: color-mix(in oklab, var(--color-base-content) 65%, var(--color-base-100)); }
+dl.outline dd { margin: 0; }
+iframe.preview {
+  display: block; width: 100%; height: 80vh; background: #fff;
+  border: 1px solid var(--color-base-300); border-radius: var(--radius-box, .75rem);
+}
+@media (prefers-reduced-motion: reduce) { .dropzone { transition: none; } }
+
+/* 步驟列：標記的 class 由測試把關，樣式用後代選擇器 */
+.steps li a, .steps li span {
+  display: inline-block; padding: 2px 10px; border-radius: 999px; white-space: nowrap;
+  border: 1px solid var(--color-base-300); text-decoration: none;
+  color: color-mix(in oklab, var(--color-base-content) 70%, transparent);
+}
+.steps li.done a, .steps li.done span { color: var(--color-success); border-color: var(--color-success); }
+.steps li.current a, .steps li.current span {
+  background: var(--color-primary); border-color: var(--color-primary);
+  color: var(--color-primary-content); font-weight: 700;
+}
+
+/* 亮暗開關：左右滑動的圓鈕 */
+.theme-switch {
+  position: relative; width: 64px; height: 32px; border-radius: 999px;
+  background: var(--color-base-300); flex: none; cursor: pointer;
+  box-shadow: inset 0 1px 3px rgb(0 0 0 / .2); transition: background-color .35s;
+}
+.theme-switch svg { position: absolute; top: 8px; width: 16px; height: 16px; opacity: .55; }
+.theme-switch .sun { left: 8px; }
+.theme-switch .moon { right: 8px; }
+.theme-switch .knob {
+  position: absolute; top: 3px; left: 3px; width: 26px; height: 26px; border-radius: 999px;
+  background: var(--color-base-100); box-shadow: 0 1px 4px rgb(0 0 0 / .35);
+  transition: transform .32s cubic-bezier(.5, 1.6, .4, 1), width .15s, background-color .35s;
+}
+.theme-switch[aria-checked=true] .knob { transform: translateX(32px); }
+.theme-switch:active .knob { width: 30px; }
+.theme-switch[aria-checked=true]:active .knob { transform: translateX(28px); }
+.theme-switch:focus-visible { outline: 2px solid var(--color-primary); outline-offset: 2px; }
+
+@media (prefers-reduced-motion: reduce) {
+  .theme-switch, .theme-switch .knob { transition: none; }
+}
+
+/* 申請頁：黏住的進度列貼在頁首下方，位置由 app.js 量頁首高度寫進 --header-h 與 --bar-h */
+.edits-bar { top: calc(var(--header-h, 4rem) + .5rem); }
+.edit { scroll-margin-top: calc(var(--header-h, 4rem) + var(--bar-h, 6rem) + 1.5rem); }
+
+/* 字詞差異：刪掉的字加刪除線，新增的字標綠 */
+.diff-del {
+  background: color-mix(in oklab, var(--color-error) 18%, transparent);
+  text-decoration: line-through; border-radius: 3px; padding: 0 2px;
+}
+.diff-add {
+  background: color-mix(in oklab, var(--color-success) 22%, transparent);
+  border-radius: 3px; padding: 0 2px;
+}
+
+/* 決定後伺服器導回 #edit-N：那張卡閃一下 */
+@keyframes flash-ok {
+  0% { box-shadow: 0 0 0 0 color-mix(in oklab, var(--color-success) 55%, transparent); }
+  100% { box-shadow: 0 0 0 14px transparent; }
+}
+@keyframes flash-no {
+  0% { box-shadow: 0 0 0 0 color-mix(in oklab, var(--color-error) 55%, transparent); }
+  100% { box-shadow: 0 0 0 14px transparent; }
+}
+.edit:target.accepted { animation: flash-ok 1s ease-out; }
+.edit:target.rejected { animation: flash-no 1s ease-out; }
+@media (prefers-reduced-motion: reduce) { .edit:target { animation: none !important; } }
+
+/* 檢查清單：一列一項，圓形的標記跟著狀態變色 */
+.checks { list-style: none; padding: 0; margin: 12px 0; }
+.checks li { display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: baseline; padding: 8px 0; }
+.checks .mark {
+  display: inline-block; min-width: 1.6rem; text-align: center; border-radius: 999px;
+  border: 1px solid var(--color-base-300);
+  color: color-mix(in oklab, var(--color-base-content) 65%, var(--color-base-100));
+}
+.checks .check-detail { color: color-mix(in oklab, var(--color-base-content) 65%, var(--color-base-100)); }
+.checks li[data-state=done] .mark { border-color: var(--color-success); color: var(--color-success); }
+.checks li[data-state=warn] .mark {
+  background: color-mix(in oklab, var(--color-warning) 20%, var(--color-base-100));
+  border-color: var(--color-warning); color: var(--color-warning);
+}
+.checks li[data-state=current] .mark {
+  background: var(--color-primary); border-color: var(--color-primary);
+  color: var(--color-primary-content);
+}
+.checks li[data-state=current] .check-label { font-weight: 700; }
+.checks li[data-state=todo] .check-label {
+  color: color-mix(in oklab, var(--color-base-content) 65%, var(--color-base-100));
+}
+
+/* 標題旁的進度字：daisyUI 與 Tailwind 也有 .progress，這裡指的是行內文字 */
+.progress {
+  position: static; display: inline; width: auto; height: auto; overflow: visible;
+  appearance: auto; border-radius: 0; background: none;
+  font-size: 0.9rem; font-weight: 400; margin-left: 8px;
+  color: color-mix(in oklab, var(--color-base-content) 65%, var(--color-base-100));
+}
+
+/* Alpine 載入前先藏起來，避免閃一下 */
+[x-cloak] { display: none !important; }
+
+/* 結果頁：列的進場動畫與展開箭頭 */
+@keyframes rise { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+.rise { animation: rise .45s cubic-bezier(.2, .7, .2, 1) both; animation-delay: calc(min(var(--i, 0), 12) * 45ms); }
+.chev { transition: transform .2s; display: inline-block; }
+.chev.open { transform: rotate(90deg); }
+@media (prefers-reduced-motion: reduce) { .rise { animation: none !important; } }
+
+/* 小夥伴：容器不擋點擊，只有角色本身與對話框可以點；位置由 pet.js 用 transform 設定 */
+#pet { position: fixed; top: 0; left: 0; z-index: 30; width: 56px; height: 36px; pointer-events: none; }
+#pet button { display: block; width: 56px; height: 36px; padding: 0; border: 0; background: none; cursor: pointer; pointer-events: auto; }
+#pet-svg { color: #2FA98C; }
+@media (max-width: 699px) { #pet { display: none; } }
+#pet .pet-bubble {
+  position: absolute; bottom: calc(100% + 30px); left: 0; width: max-content; max-width: 14rem;
+  pointer-events: auto; padding: .4rem .75rem; border-radius: var(--radius-box, .75rem);
+  background: var(--color-base-100); color: var(--color-base-content);
+  border: 1px solid var(--color-base-300); box-shadow: 0 2px 8px rgb(0 0 0 / .18); font-size: .875rem; line-height: 1.4;
+}
+#pet .pet-bubble[hidden] { display: none; }
+#pet.pet-flip .pet-bubble { left: auto; right: 0; }
+#pet.pet-below .pet-bubble { bottom: auto; top: calc(100% + 8px); }
+
+/* 小夥伴：基本動作 */
+@keyframes pet-bob { 0%,100% { transform: translateY(0) } 50% { transform: translateY(-2px) } }
+@keyframes pet-step { 0%,100% { transform: translateY(0) } 50% { transform: translateY(-2px) } }
+@keyframes pet-hop { 0%,100% { transform: translateY(0) scale(1,1) } 15% { transform: translateY(0) scale(1.1,.85) } 40% { transform: translateY(-18px) scale(.95,1.08) } 65% { transform: translateY(0) scale(1.08,.9) } 82% { transform: translateY(-6px) } }
+@keyframes pet-land { 0% { transform: scale(1.18,.78) } 100% { transform: scale(1,1) } }
+@keyframes pet-blink { 0%,92%,100% { transform: scaleY(1) } 96% { transform: scaleY(0.1) } }
+#pet-svg { overflow: visible; transform-origin: 50% 100%; transition: rotate .15s; animation: pet-bob 2.4s ease-in-out infinite; }
+#pet-svg[data-frame=a], #pet-svg[data-frame=b] { animation: pet-step .22s linear infinite; }
+#pet-svg[data-frame=jump] { animation: none; transform: scale(.94,1.1); }
+#pet-svg.land { animation: pet-land .22s ease-out; }
+#pet-svg.hop { animation: pet-hop .7s ease-out; }
+#pet-svg .arm-l, #pet-svg .arm-r, #pet-svg .eye, #pet-svg .prop { transform-box: fill-box; }
+#pet-svg .eye { transform-origin: center; animation: pet-blink 4.5s infinite; }
+#pet-svg[data-mood=happy] .eye { animation: none; transform: scaleY(.5) translateY(50%); }
+#pet-svg[data-frame=a] .leg-a, #pet-svg[data-frame=b] .leg-b, #pet-svg[data-frame=jump] .leg-a, #pet-svg[data-frame=jump] .leg-b { transform: translateY(-1px); }
+#pet-svg[data-frame=jump] .arm-l, #pet-svg[data-frame=jump] .arm-r { transform: translateY(-2px); }
+#pet-svg .prop { display: none; }
+/* 推眼鏡：右手沿著身體外側往上抬到鏡框旁，鏡框跟著被頂一下 */
+@keyframes pet-push-arm { 0%,55%,100% { transform: none } 64%,90% { transform: translateY(-2.6px) } 72% { transform: translateY(-3.2px) } 80% { transform: translateY(-2.6px) } }
+@keyframes pet-push-glass { 0%,66%,100% { transform: none } 72% { transform: translateY(-.8px) } 80%,90% { transform: translateY(-.3px) } }
+#pet-svg[data-act=glasses] .prop-glasses, #pet-svg[data-act=point] .prop-glasses { display: inline; }
+#pet-svg[data-act=glasses][data-frame=idle] .prop-glasses { animation: pet-push-glass 3s infinite; }
+#pet-svg[data-act=glasses][data-frame=idle] .arm-r { animation: pet-push-arm 3s infinite; }
+/* 教鞭：左手拿著，往下指著腳下那張卡 */
+@keyframes pet-tap { 0%,100% { transform: rotate(0) } 40% { transform: rotate(-9deg) } 52% { transform: rotate(3deg) } 64% { transform: rotate(-5deg) } 76% { transform: rotate(0) } }
+#pet-svg[data-act=point][data-frame=idle] .prop-stick { display: inline; transform-origin: 100% 0; animation: pet-tap 1.8s ease-in-out infinite; }
+#pet-svg[data-act=point][data-frame=idle] .eye { animation: none; transform: translate(-.8px,.8px); }
+/* 看書：書攤在腳下的平台上，低頭看，偶爾伸手翻頁 */
+@keyframes pet-page { 0%,80%,100% { opacity: 0 } 86%,94% { opacity: 1 } }
+@keyframes pet-read { 0%,100% { transform: translate(.5px,.9px) } 50% { transform: translate(1px,.9px) } }
+@keyframes pet-flip-arm { 0%,78%,100% { transform: none } 84%,94% { transform: translate(1.2px,2.8px) } }
+#pet-svg[data-act=book][data-frame=idle] .prop-book { display: inline; }
+#pet-svg[data-act=book][data-frame=idle] .page-turn { animation: pet-page 3.2s infinite; }
+#pet-svg[data-act=book][data-frame=idle] .eye { animation: pet-read 2.2s ease-in-out infinite; }
+#pet-svg[data-act=book][data-frame=idle] .arm-r { animation: pet-flip-arm 3.2s infinite; }
+@keyframes pet-scan { 0%,100% { transform: translate(.9px,-.5px) } 50% { transform: translate(.9px,.7px) } }
+@keyframes pet-sheet { 0%,100% { transform: rotate(4deg) } 50% { transform: rotate(7deg) } }
+#pet-svg[data-act=paper][data-frame=idle] .prop-paper { display: inline; transform-origin: 0 100%; animation: pet-sheet 2.6s ease-in-out infinite; }
+#pet-svg[data-act=paper][data-frame=idle] .eye { animation: pet-scan 1.8s ease-in-out infinite; }
+@keyframes pet-pop { 0% { opacity: 0; transform: translateY(2px) scale(.4) } 25% { opacity: 1; transform: translateY(0) scale(1.15) } 40%,75% { opacity: 1; transform: none } 100% { opacity: 0; transform: translateY(-2px) } }
+@keyframes pet-shake { 0%,100% { transform: translateX(0) } 20%,60% { transform: translateX(-4px) } 40%,80% { transform: translateX(4px) } }
+#pet-svg[data-act=yes] .prop-yes, #pet-svg[data-act=no] .prop-no { display: inline; transform-origin: center; animation: pet-pop 1.6s ease-out infinite; }
+#pet-svg[data-act=no][data-frame=idle] { animation: pet-shake .45s 2; }
+#pet-svg[data-act=yes][data-frame=idle] .arm-l, #pet-svg[data-act=yes][data-frame=idle] .arm-r { transform: translateY(-2px); }
+@keyframes pet-wave { 0%,100% { transform: translateY(-3px) } 50% { transform: translateY(-1px) } }
+@keyframes pet-confetti { 0% { opacity: 0; transform: translate(0,3px) } 15% { opacity: 1 } 100% { opacity: 0; transform: translate(var(--dx), var(--dy)) rotate(180deg) } }
+@keyframes pet-cheer { 0%,100% { transform: translateY(0) } 50% { transform: translateY(-6px) } }
+#pet-svg[data-act=cheer][data-frame=idle] { animation: pet-cheer .6s ease-in-out infinite; }
+#pet-svg[data-act=cheer][data-frame=idle] .arm-l { animation: pet-wave .6s ease-in-out infinite; }
+#pet-svg[data-act=cheer][data-frame=idle] .arm-r { animation: pet-wave .6s ease-in-out infinite reverse; }
+#pet-svg[data-act=cheer] .prop-cheer { display: inline; }
+#pet-svg[data-act=cheer] .prop-cheer rect { animation: pet-confetti 1.4s ease-out infinite; }
+/* 睡覺：腳收起來趴在平台上，閉眼、慢慢呼吸；睡著時不走動 */
+@keyframes pet-z { 0% { opacity: 0; transform: translate(0,0) } 30% { opacity: 1 } 100% { opacity: 0; transform: translate(2px,-4px) } }
+@keyframes pet-sleep { 0%,100% { transform: translateY(8px) scale(1.06,.9) } 50% { transform: translateY(8px) scale(1.1,.84) } }
+#pet-svg[data-act=sleep][data-frame=idle] { animation: pet-sleep 3.2s ease-in-out infinite; }
+#pet-svg[data-act=sleep][data-frame=idle] .leg-a, #pet-svg[data-act=sleep][data-frame=idle] .leg-b { transform: translateY(-2px); }
+#pet-svg[data-act=sleep][data-frame=idle] .arm-l, #pet-svg[data-act=sleep][data-frame=idle] .arm-r { transform: translateY(2px); }
+#pet-svg[data-act=sleep] .eye { animation: none; transform: scaleY(.2) translateY(150%); }
+#pet-svg[data-act=sleep] .prop-sleep { display: inline; }
+#pet-svg[data-act=sleep] .prop-sleep text { animation: pet-z 2.4s ease-out infinite; }
+@keyframes pet-dot { 0%,100% { opacity: .2 } 30% { opacity: 1; transform: translateY(-.8px) } }
+@keyframes pet-look { 0%,100% { transform: translate(-.6px,-.6px) } 50% { transform: translate(.6px,-.6px) } }
+#pet-svg[data-act=think] .prop-think { display: inline; }
+#pet-svg[data-act=think] .prop-think rect { animation: pet-dot 1.2s infinite; }
+#pet-svg[data-act=think] .eye { animation: pet-look 2.4s ease-in-out infinite; }
+@media (prefers-reduced-motion: reduce) { #pet-svg, #pet-svg * { animation: none !important; } }

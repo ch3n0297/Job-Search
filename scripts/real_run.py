@@ -38,6 +38,9 @@ from jobapply.store import Store
 from jobapply.web.app import create_app
 
 WAIT_MS = 180_000  # 模型呼叫與讀職缺可能要十到六十秒，等待頁面的逾時給足
+WIDE_WIDTH = 1100  # 平常的視窗寬度
+NARROW_WIDTH = 700  # 介面最窄支援的寬度；每步另拍一張
+VIEWPORT_HEIGHT = 900
 # 預設只抓這三家；都要在種子名單裡
 DEFAULT_COMPANIES = [("ashby", "baseten"), ("ashby", "replit"), ("ashby", "modal")]
 TEST_PROFILE = Profile(
@@ -295,6 +298,20 @@ class Session:
         if error.count():
             raise StepError(f"頁面顯示錯誤：{' '.join(error.first.inner_text().split())}")
 
+    def shoot(self, name: str, lines: list[str]) -> None:
+        """存一張 1100 寬的整頁截圖，再存一張 700 寬的；700 寬時橫向超出就記在 lines。"""
+        page = self.page
+        page.screenshot(path=self.out / f"{name}.png", full_page=True)
+        page.set_viewport_size({"width": NARROW_WIDTH, "height": VIEWPORT_HEIGHT})
+        try:
+            page.wait_for_timeout(300)  # 等版面重排穩定
+            page.screenshot(path=self.out / f"{name}-700.png", full_page=True)
+            width = page.evaluate("document.documentElement.scrollWidth")
+            if width > NARROW_WIDTH:
+                lines.append(f"- 700 寬時頁面橫向超出：{width}")
+        finally:
+            page.set_viewport_size({"width": WIDE_WIDTH, "height": VIEWPORT_HEIGHT})
+
     def step_resume(self) -> list[str]:
         page = self.page
         page.goto(f"{self.base}/resume")
@@ -311,7 +328,7 @@ class Session:
             *[f"  - {note}" for note in added + missing],
             f"- 整理出的 Markdown：{len(markdown)} 字元；開頭 {quote(markdown, 300)}",
         ]
-        page.screenshot(path=self.out / "01-匯入履歷.png", full_page=True)
+        self.shoot("01-匯入履歷", lines)
         if self.args.offline:
             # 示範用的假模型只會把整份文字放進 Summary，沒有條列可改；換成樣本 Markdown 才走得完
             page.locator("textarea[name=markdown]").fill(OFFLINE_RESUME)
@@ -322,11 +339,21 @@ class Session:
         return lines
 
     def describe_rows(self, rows: Locator) -> list[str]:
-        """結果頁表格的每一列：公司、職稱、分數、理由、落差。"""
+        """結果頁清單的每一列：公司與地點、職稱、分數、理由、落差。"""
         lines = []
         for i in range(rows.count()):
-            company, title, _, scores, reason, gap, _ = rows.nth(i).locator("td").all_inner_texts()
-            fields = [company, title, scores, reason, gap]
+            row = rows.nth(i)
+            # 收合的面板 inner_text 是空的，所以全部用 text_content
+            fields = [
+                (row.locator(sel).text_content() or "").removeprefix("・")
+                for sel in (
+                    ".match-meta",
+                    ".match-title",
+                    ".match-scores",
+                    ".match-reason p",
+                    ".match-gap p",
+                )
+            ]
             lines.append(f"  - {' ／ '.join(' '.join(field.split()) for field in fields)}")
         return lines
 
@@ -339,8 +366,8 @@ class Session:
         state = pipeline.load_state(self.store)
         rows = self.store.list_companies(enabled_only=True)
         failed = [row for row in rows if row.last_error]
-        passed = page.locator("main > table.matches tbody tr")
-        blocked = page.locator("#blocked tbody tr")
+        passed = page.locator("#passed .match")
+        blocked = page.locator("#blocked .match")
         lines = [
             "- 操作：回首頁按「找適合我的職缺」（用公司名單裡啟用的公司），等結果頁出現。",
             f"- 抓了 {len(rows)} 家公司、{len(failed)} 家失敗，"
@@ -354,17 +381,17 @@ class Session:
             f"- 結果頁通過的清單 {passed.count()} 列：",
             *self.describe_rows(passed),
         ]
-        page.screenshot(path=self.out / "02-通過的清單.png", full_page=True)
+        self.shoot("02-通過的清單", lines)
         page.locator("#blocked summary").click()
         lines += [f"- 展開「看被擋掉的」：{blocked.count()} 列：", *self.describe_rows(blocked)]
-        page.screenshot(path=self.out / "02-被擋掉的.png", full_page=True)
+        self.shoot("02-被擋掉的", lines)
         if passed.count() == 0:
             raise StepError("這一輪沒有職缺通過，沒有可審查的修改。可以換 --boards 再試。")
         return lines
 
     def step_edits(self) -> list[str]:
         page = self.page
-        page.locator("main > table.matches").get_by_role("link", name="審查修改").first.click()
+        page.locator("#passed").get_by_role("link", name="審查修改").first.click()
         # 沒有任何修改時，申請頁直接停在步驟四，所以兩個區塊任一個出現都算建好了
         self.wait_outcome("#edits, #pdf")
         self.app_id = page.url.rsplit("/", 1)[1].split("#")[0].split("?")[0]
@@ -393,7 +420,7 @@ class Session:
                 f"  - 違規：{'；'.join(violations) or '無'}",
                 f"  - 警告：{'；'.join(warnings) or '無'}",
             ]
-        page.screenshot(path=self.out / "03-確認修改.png", full_page=True)
+        self.shoot("03-確認修改", lines)
         if page.locator("#edits").count():
             page.get_by_role("link", name="下一步").click()
             self.wait_outcome("#pdf")
@@ -415,7 +442,7 @@ class Session:
             f"- PDF：{len(reader.pages)} 頁（已存成 `resume-tailored.pdf`）",
             f"- 前 300 字：{quote(text, 300)}",
         ]
-        page.screenshot(path=self.out / "04-產生PDF.png", full_page=True)
+        self.shoot("04-產生PDF", lines)
         page.get_by_role("link", name="下一步").click()
         self.wait_outcome("#fill")
         return lines
@@ -451,7 +478,7 @@ class Session:
             f"- 假申請表的 POST 計數：{self.form.posts}",
             f"- 填表當下的截圖：`{report.screenshot}`",
         ]
-        page.screenshot(path=self.out / "05-填申請表.png", full_page=True)
+        self.shoot("05-填申請表", lines)
         return lines
 
 
@@ -545,7 +572,10 @@ def drive(
     with FakeForm() as form, LiveApp(app) as live, sync_playwright() as pw:
         browser = pw.chromium.launch(headless=not args.headed)
         try:
-            page = browser.new_page(viewport={"width": 1100, "height": 900})
+            context = browser.new_context(viewport={"width": WIDE_WIDTH, "height": VIEWPORT_HEIGHT})
+            # 導覽不擋住流程；沙盒 iframe 讀 localStorage 會丟錯，所以要包起來
+            context.add_init_script("try { localStorage.setItem('guide-seen', '1'); } catch (e) {}")
+            page = context.new_page()
             page.set_default_timeout(30_000)
             session = Session(page, live.url, args, out, clock)
             session.form = form

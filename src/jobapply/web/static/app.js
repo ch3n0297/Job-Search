@@ -39,6 +39,41 @@ document.querySelectorAll("[data-dropzone]").forEach((zone) => {
   input.addEventListener("change", showChosen);
 });
 
+// 亮暗開關：按下換主題並記住；沒有記住的選擇時，現在的樣子跟著系統。
+const themeSwitch = document.querySelector(".theme-switch");
+if (themeSwitch) {
+  const root = document.documentElement;
+  const isDark = () => (root.dataset.theme
+    ? root.dataset.theme === "dim"
+    : window.matchMedia("(prefers-color-scheme: dark)").matches);
+  const showState = () => {
+    themeSwitch.setAttribute("aria-checked", String(isDark()));
+    themeSwitch.setAttribute("aria-label", isDark() ? "切換成亮色" : "切換成暗色");
+  };
+  themeSwitch.addEventListener("click", () => {
+    const next = isDark() ? "silk" : "dim";
+    root.dataset.theme = next;
+    try {
+      localStorage.setItem("theme", next);
+    } catch (error) {
+      // 存不下來也沒關係，這次瀏覽仍然有效
+    }
+    showState();
+  });
+  showState();
+}
+
+// 黏住的進度列要貼在頁首下方：頁首窄的時候會變成兩行，所以量高度寫進 CSS 變數。
+function measureStickies() {
+  const root = document.documentElement.style;
+  const header = document.querySelector("body > header");
+  const bar = document.querySelector(".edits-bar");
+  if (header) root.setProperty("--header-h", header.offsetHeight + "px");
+  if (bar) root.setProperty("--bar-h", bar.offsetHeight + "px");
+}
+measureStickies();
+window.addEventListener("resize", measureStickies);
+
 // 從瀏覽器的「上一頁」回來時，把處理中的狀態重置。
 window.addEventListener("pageshow", (event) => {
   if (event.persisted) window.location.reload();

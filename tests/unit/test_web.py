@@ -276,6 +276,31 @@ def test_untrusted_text_is_escaped(client: TestClient, store: Store) -> None:
     assert "<script>alert" not in detail.text
 
 
+def test_rewrite_card_marks_changed_words(client: TestClient, store: Store) -> None:
+    app_id = make_application(client, store)
+    page = client.get(f"/applications/{app_id}")
+    card = re.search(r'<article class="edit pending[^>]*id="edit-e1".*?</article>', page.text, re.S)
+    assert card
+    assert 'class="diff-add"' in card[0]
+    assert 'class="diff-del"' in card[0]
+
+
+def test_diff_marks_escape_untrusted_words(client: TestClient, store: Store) -> None:
+    app_id = make_application(client, store)
+    item = store.get_application(app_id)
+    assert item is not None
+    edits = [
+        e.model_copy(update={"before": "<script>alert(1)</script> x", "after": "<b>y</b> x"})
+        if e.id == "e1"
+        else e
+        for e in item.edits
+    ]
+    store.save_application(item.model_copy(update={"edits": edits}))
+    page = client.get(f"/applications/{app_id}")
+    assert "<script>alert" not in page.text
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in page.text
+
+
 def test_model_reason_is_escaped(store: Store, tmp_path: Path, rec: Recorder) -> None:
     def propose(system: str, user: str) -> Proposal:
         from jobapply.tailor import ProposedEdit
@@ -2527,10 +2552,15 @@ def test_run_shows_passed_jobs_blocked_jobs_and_review_links(
 
     assert page.status_code == 200
     assert str(page.url).endswith("/run")
-    summary = re.search(r'<div class="banner ok" id="run-done">(.*?)</div>', page.text, re.S)
-    assert summary and " ".join(summary[1].split()) == (
-        "公司名單抓回 5 則，符合條件 5 則，進粗篩 5 則，通過 2 則。"
+    stats = dict(
+        re.findall(
+            r'data-stat="(\w+)".*?<div class="stat-value[^"]*">\s*(\d+)\s*</div>',
+            page.text,
+            re.S,
+        )
     )
+    assert 'id="run-done"' in page.text
+    assert stats == {"fetched": "5", "candidates": "5", "shortlisted": "5", "passed": "2"}
     assert "通過的職缺（2 則）" in page.text
     apps = {a.job_id: a.id for a in store.list_applications()}
     assert set(apps) == {"fit1", "fit2"}
@@ -2836,7 +2866,7 @@ TAGGED = [
 
 
 def companies_table(html: str) -> str:
-    found = re.search(r'<table class="companies">(.*?)</table>', html, re.S)
+    found = re.search(r'<table class="companies[^"]*">(.*?)</table>', html, re.S)
     assert found, "公司名單頁沒有 table.companies"
     return found[1]
 

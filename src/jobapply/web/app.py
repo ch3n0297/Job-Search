@@ -32,6 +32,7 @@ from jobapply.llm import LLM, LLMError
 from jobapply.models import Application, Company, Edit, Job, Pending, RunState
 from jobapply.resume_md import facts_text, parse
 from jobapply.store import Store
+from jobapply.web.worddiff import word_diff
 
 _HERE = Path(__file__).parent
 _PAGE_SIZE = 20
@@ -563,6 +564,7 @@ def create_app(
             {
                 "edit": edit,
                 "new_words": guard.new_words(base_text, edit.after) if edit.op == "rewrite" else [],
+                "diff": word_diff(edit.before, edit.after) if edit.op == "rewrite" else None,
             }
             for edit in item.edits
         ]

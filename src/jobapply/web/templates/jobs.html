@@ -23,102 +23,108 @@
 {% endif %}
 {% endif %}
 
-<div class="columns">
-  <section class="card">
-    <h2>從公司名單找</h2>
-    <p class="muted">會從名單裡啟用的 {{ company_count }} 家公司抓。<a href="/companies">管理公司名單</a></p>
+<div class="grid grid-cols-2 max-[760px]:grid-cols-1 gap-x-4 gap-y-10 mt-10 mb-4">
+  <section class="card bg-base-100 border border-base-300 shadow-sm min-w-0 !my-0" data-plat="jobs-fetch" data-pet="default">
+    <h2 class="!mt-0 text-lg font-bold">從公司名單找</h2>
+    <p class="text-base-content/65">會從名單裡啟用的 {{ company_count }} 家公司抓。<a class="link ml-1" href="/companies">管理公司名單</a></p>
     <form method="post" action="/jobs/fetch" data-busy-text="處理中，大約需要十到三十秒…">
-      <label class="inline"><input type="checkbox" name="california" {{ 'checked' if form.california }}> 只看加州</label>
-      <label class="inline"><input type="checkbox" name="remote" {{ 'checked' if form.remote }}> 包含美國遠端</label>
-      <label class="inline"><input type="checkbox" name="sponsorship" {{ 'checked' if form.sponsorship }}> 我需要簽證贊助</label>
+      <label class="flex items-center gap-2 cursor-pointer"><input type="checkbox" name="california" class="checkbox checkbox-sm" {{ 'checked' if form.california }}> 只看加州</label>
+      <label class="flex items-center gap-2 cursor-pointer"><input type="checkbox" name="remote" class="checkbox checkbox-sm" {{ 'checked' if form.remote }}> 包含美國遠端</label>
+      <label class="flex items-center gap-2 cursor-pointer"><input type="checkbox" name="sponsorship" class="checkbox checkbox-sm" {{ 'checked' if form.sponsorship }}> 我需要簽證贊助</label>
       <label>職稱關鍵字
-        <input type="text" name="keyword" value="{{ form.keyword }}" placeholder="例如 engineer">
+        <input class="input w-full mt-1" type="text" name="keyword" value="{{ form.keyword }}" placeholder="例如 engineer">
       </label>
-      <button class="button primary" type="submit">找職缺</button>
+      <button class="btn btn-primary whitespace-nowrap mt-2" type="submit">找職缺</button>
     </form>
   </section>
-  <section class="card">
-    <h2>直接貼上職缺</h2>
+  <section class="card bg-base-100 border border-base-300 shadow-sm min-w-0 !my-0" data-plat="jobs-manual">
+    <h2 class="!mt-0 text-lg font-bold">直接貼上職缺</h2>
     <form method="post" action="/jobs/manual">
-      <label>公司 <input type="text" name="company" value="{{ form.company }}"></label>
-      <label>職稱 <input type="text" name="title" value="{{ form.title }}"></label>
-      <label>職缺網址 <input type="text" name="url" value="{{ form.url }}"></label>
+      <label>公司 <input class="input w-full mt-1" type="text" name="company" value="{{ form.company }}"></label>
+      <label>職稱 <input class="input w-full mt-1" type="text" name="title" value="{{ form.title }}"></label>
+      <label>職缺網址 <input class="input w-full mt-1" type="text" name="url" value="{{ form.url }}"></label>
       <label>職缺內文
-        <textarea name="text" rows="8">{{ form.text }}</textarea>
+        <textarea class="textarea w-full mt-1 font-mono text-sm" name="text" rows="8">{{ form.text }}</textarea>
       </label>
-      <button class="button secondary" type="submit">存下這則職缺</button>
+      <button class="btn btn-outline whitespace-nowrap mt-2" type="submit">存下這則職缺</button>
     </form>
   </section>
 </div>
 
-<h2>已存的職缺（共 {{ total }} 則）</h2>
-<form class="refresh" method="post" action="/jobs/refresh" data-busy-text="處理中，公司多的時候可能要一兩分鐘…">
-  {% if last_fetch_at %}<span class="muted">上次更新：{{ last_fetch_at }}</span>{% endif %}
-  <button class="button secondary small" type="submit">更新職缺</button>
-</form>
+<div class="flex flex-wrap items-end justify-between gap-x-6 gap-y-2">
+  <h2>已存的職缺（共 {{ total }} 則）</h2>
+  <form class="flex flex-wrap items-center gap-x-3 gap-y-1 mb-3" method="post" action="/jobs/refresh" data-busy-text="處理中，公司多的時候可能要一兩分鐘…">
+    {% if last_fetch_at %}<span class="text-base-content/65">上次更新：{{ last_fetch_at }}</span>{% endif %}
+    <button class="btn btn-outline btn-sm whitespace-nowrap" type="submit">更新職缺</button>
+  </form>
+</div>
 {% if total %}
-<form class="filters" method="get" action="/jobs">
-  <label>查詢
-    <input type="text" name="q" value="{{ filters.q }}" placeholder="公司、職稱或地點">
+<form class="flex flex-wrap items-end gap-x-4 gap-y-2 my-3" method="get" action="/jobs">
+  <label class="!m-0">查詢
+    <input class="input input-sm block mt-1 w-56" type="text" name="q" value="{{ filters.q }}" placeholder="公司、職稱或地點">
   </label>
-  <label>公司
-    <select name="company">
+  <label class="!m-0">公司
+    <select class="select select-sm block mt-1 w-48" name="company">
       <option value="">全部公司</option>
       {% for name in companies %}
       <option value="{{ name }}" {{ 'selected' if name == filters.company }}>{{ name }}</option>
       {% endfor %}
     </select>
   </label>
-  <label>簽證贊助
-    <select name="sponsorship">
+  <label class="!m-0">簽證贊助
+    <select class="select select-sm block mt-1" name="sponsorship">
       {% for value, text in [("", "全部"), ("yes", "有提供"), ("no", "不提供"), ("unknown", "不明")] %}
       <option value="{{ value }}" {{ 'selected' if value == filters.sponsorship }}>{{ text }}</option>
       {% endfor %}
     </select>
   </label>
-  <label class="inline"><input type="checkbox" name="remote" value="1" {{ 'checked' if filters.remote }}> 只看遠端</label>
-  <button class="button primary small" type="submit">套用</button>
-  <a href="/jobs">清除條件</a>
+  <label class="flex items-center gap-2 cursor-pointer !m-0 h-8"><input type="checkbox" name="remote" value="1" class="checkbox checkbox-sm" {{ 'checked' if filters.remote }}> 只看遠端</label>
+  <button class="btn btn-primary btn-sm whitespace-nowrap" type="submit">套用</button>
+  <a class="link h-8 inline-flex items-center whitespace-nowrap" href="/jobs">清除條件</a>
 </form>
-<p class="muted">符合條件 {{ matched }} 則，第 {{ page }}／{{ pages }} 頁</p>
+<p class="text-base-content/65">符合條件 {{ matched }} 則，第 {{ page }}／{{ pages }} 頁</p>
 {% endif %}
 {% if jobs %}
-<table>
-  <thead>
-    <tr><th>公司</th><th>職稱</th><th>地點</th><th>薪資</th><th>簽證贊助</th><th>連結</th><th></th></tr>
-  </thead>
-  <tbody>
-  {% for job in jobs %}
-  <tr>
-    <td>{{ job.company }}</td>
-    <td>{{ job.title }}</td>
-    <td>{{ job.location or "—" }}</td>
-    <td>{{ job.salary_text or "—" }}</td>
-    <td>{{ {"yes": "有提供", "no": "不提供", "unknown": "不明"}[job.sponsorship] }}</td>
-    <td>
-      {% if job.url.startswith(("http://", "https://")) %}
-      <a href="{{ job.url }}" target="_blank" rel="noopener noreferrer">原文</a>
-      {% else %}—{% endif %}
-    </td>
-    <td>
-      <form method="post" action="/applications" data-busy-text="處理中，大約需要十到三十秒…">
-        <input type="hidden" name="job_id" value="{{ job.id }}">
-        <button class="button primary small" type="submit">針對這則改履歷</button>
-      </form>
-    </td>
-  </tr>
-  {% endfor %}
-  </tbody>
-</table>
+<div class="rounded-box border border-base-300 bg-base-100 mt-10" data-plat="jobs-table">
+  <table class="table table-sm">
+    <thead>
+      <tr><th>公司</th><th>職稱</th><th>地點</th><th>薪資／簽證贊助</th><th>連結</th></tr>
+    </thead>
+    <tbody>
+    {% for job in jobs %}
+    <tr class="align-top">
+      <td class="wrap-anywhere">{{ job.company }}</td>
+      <td class="wrap-anywhere font-medium">{{ job.title }}</td>
+      <td class="wrap-anywhere">{{ job.location or "—" }}</td>
+      <td class="wrap-anywhere">
+        <div>{{ job.salary_text or "—" }}</div>
+        <div class="text-xs text-base-content/65">{{ {"yes": "有提供", "no": "不提供", "unknown": "不明"}[job.sponsorship] }}</div>
+      </td>
+      <td>
+        <div class="flex flex-col items-start gap-2">
+          {% if job.url.startswith(("http://", "https://")) %}
+          <a class="link" href="{{ job.url }}" target="_blank" rel="noopener noreferrer">原文</a>
+          {% else %}—{% endif %}
+          <form method="post" action="/applications" data-busy-text="處理中，大約需要十到三十秒…">
+            <input type="hidden" name="job_id" value="{{ job.id }}">
+            <button class="btn btn-primary btn-xs whitespace-nowrap" type="submit">針對這則改履歷</button>
+          </form>
+        </div>
+      </td>
+    </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+</div>
 {% if pages > 1 %}
-<nav class="pager">
-  {% if prev_href %}<a href="{{ prev_href }}">上一頁</a>{% else %}<span class="muted">上一頁</span>{% endif %}
-  {% if next_href %}<a href="{{ next_href }}">下一頁</a>{% else %}<span class="muted">下一頁</span>{% endif %}
+<nav class="flex justify-center gap-3 my-4">
+  {% if prev_href %}<a class="btn btn-outline btn-sm" href="{{ prev_href }}">上一頁</a>{% else %}<span class="btn btn-outline btn-sm btn-disabled">上一頁</span>{% endif %}
+  {% if next_href %}<a class="btn btn-outline btn-sm" href="{{ next_href }}">下一頁</a>{% else %}<span class="btn btn-outline btn-sm btn-disabled">下一頁</span>{% endif %}
 </nav>
 {% endif %}
 {% elif total %}
-<p class="muted">沒有符合條件的職缺。<a href="/jobs">清除條件</a></p>
+<p class="text-base-content/65">沒有符合條件的職缺。<a class="link ml-1" href="/jobs">清除條件</a></p>
 {% else %}
-<p class="muted">還沒有職缺。從上面找，或直接貼一則。</p>
+<p class="text-base-content/65">還沒有職缺。從上面找，或直接貼一則。</p>
 {% endif %}
 {% endblock %}

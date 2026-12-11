@@ -1,28 +1,29 @@
 {% extends "base.html" %}
 {% block content %}
 {% set labels = {"pending": "待確認", "accepted": "已接受", "rejected": "已拒絕"} %}
+{% set tag_colors = {"pending": "badge-warning", "accepted": "badge-success", "rejected": "badge-error"} %}
 {% set base = "/applications/" ~ application.id %}
 {% macro checklist(checks) %}
-<ol class="checks">
+<ol class="checks rounded-box border border-base-300 bg-base-100 divide-y divide-base-300 px-4 !mt-10 mb-4" data-plat="app-checks" data-pet="default">
   {% for check in checks %}
   <li data-check="{{ check.key }}" data-state="{{ check.state }}">
     <b class="mark">{% if check.state == "done" %}✓{% elif check.state == "warn" %}!{% else %}{{ loop.index }}{% endif %}</b>
     <span class="check-label">{{ check.label }}</span>
     {% if check.detail %}<span class="check-detail">{{ check.detail }}</span>{% endif %}
-    {% if check.key == "decided" and check.state != "done" %}<a href="{{ base }}?step=3">回步驟三決定</a>{% endif %}
+    {% if check.key == "decided" and check.state != "done" %}<a class="link" href="{{ base }}?step=3">回步驟三決定</a>{% endif %}
   </li>
   {% endfor %}
 </ol>
 {% endmacro %}
-<section class="card">
-  <h1>{% if job %}{{ job.company }}：{{ job.title }}{% else %}（這則職缺已經不在了）{% endif %}</h1>
+<section class="rounded-box border border-base-300 bg-base-100 shadow-sm px-5 py-3 mt-6 mb-10" data-plat="app-job">
+  <h1 class="text-xl font-bold !m-0">{% if job %}{{ job.company }}：{{ job.title }}{% else %}（這則職缺已經不在了）{% endif %}</h1>
   {% if job %}
-  <p class="muted">
+  <p class="text-base-content/65 text-sm !m-0 mt-1">
     {{ job.location or "地點未標示" }}
     ・薪資：{{ job.salary_text or "未標示" }}
     ・簽證贊助：{{ {"yes": "有提供", "no": "不提供", "unknown": "不明"}[job.sponsorship] }}
     {% if job.url.startswith(("http://", "https://")) %}
-    ・<a href="{{ job.url }}" target="_blank" rel="noopener noreferrer">職缺原文</a>
+    ・<a class="link" href="{{ job.url }}" target="_blank" rel="noopener noreferrer">職缺原文</a>
     {% endif %}
   </p>
   {% endif %}
@@ -30,53 +31,88 @@
 
 {% if current == 3 %}
 <section id="edits">
-  <h2>步驟三：確認修改</h2>
+  <div class="edits-bar sticky z-10 rounded-box border border-base-300 bg-base-100 shadow-md p-4 mb-10" data-plat="app-bar" data-plat-sticky data-plat-goal-only>
+    <div class="flex flex-wrap items-center gap-x-4 gap-y-2">
+      <h2 class="text-lg font-bold !m-0">步驟三：確認修改</h2>
+      {% if cards %}
+      <p class="summary font-bold text-sm !m-0 tabular-nums">
+        共 {{ summary.total }} 條修改：已接受 {{ summary.accepted }}、已拒絕 {{ summary.rejected }}、待確認 {{ summary.pending }}、不能接受 {{ summary.blocked }}
+      </p>
+      {% endif %}
+      <div class="ml-auto flex flex-wrap items-center gap-2">
+        {% if cards %}
+        <form method="post" action="{{ base }}/accept-clean" class="!m-0">
+          <button class="btn btn-outline btn-sm whitespace-nowrap" type="submit">接受所有沒問題的</button>
+        </form>
+        {% endif %}
+        <a class="btn btn-primary btn-sm whitespace-nowrap" href="{{ base }}?step=4" data-pet="next">下一步</a>
+      </div>
+    </div>
+    {% if cards %}
+    <div class="h-2 rounded-full bg-base-300 overflow-hidden mt-3" role="progressbar" aria-label="已決定的比例" aria-valuemin="0" aria-valuemax="100" aria-valuenow="{{ (summary.accepted + summary.rejected) * 100 // summary.total }}">
+      <div class="h-full rounded-full bg-success transition-[width] duration-500 ease-out" style="width: {{ (summary.accepted + summary.rejected) * 100 // summary.total }}%"></div>
+    </div>
+    {% endif %}
+  </div>
   {% if cards %}
-  <p class="summary">
-    共 {{ summary.total }} 條修改：已接受 {{ summary.accepted }}、已拒絕 {{ summary.rejected }}、待確認 {{ summary.pending }}、不能接受 {{ summary.blocked }}
-  </p>
-  <form method="post" action="{{ base }}/accept-clean">
-    <button class="button secondary" type="submit">接受所有沒問題的</button>
-  </form>
+  {% set first = namespace(pending=true) %}
   {% for card in cards %}
   {% set edit = card.edit %}
-  <article class="edit {{ edit.status }}" id="edit-{{ edit.id }}">
-    <p class="status-line"><span class="tag {{ edit.status }}">{{ labels[edit.status] }}</span></p>
-    <p class="label">原文</p>
-    <p class="before">{{ edit.before }}</p>
-    <p class="label">改成</p>
-    {% if edit.op == "hide" %}
-    <p class="after">這一條會從這份履歷拿掉</p>
-    {% else %}
-    <p class="after">{{ edit.after }}</p>
-    <p class="muted">這條改寫新增的詞：{% if card.new_words %}{{ card.new_words|join("、") }}{% else %}沒有新增的詞{% endif %}</p>
+  {% set is_todo = edit.status == "pending" and first.pending %}
+  {% if is_todo %}{% set first.pending = false %}{% endif %}
+  <article class="edit {{ edit.status }} rounded-box border bg-base-100 shadow-sm p-4 mb-10 {{ 'border-success bg-success/5' if edit.status == 'accepted' else ('opacity-60 border-base-300' if edit.status == 'rejected' else 'border-base-300') }}" id="edit-{{ edit.id }}" data-plat="app-edit"{{ ' data-pet=todo' if is_todo }}>
+    <div class="flex flex-wrap items-center gap-2 text-sm">
+      <span class="font-mono opacity-50">{{ loop.index }}/{{ loop.length }}</span>
+      <span class="badge badge-sm {{ 'badge-info' if edit.op == 'rewrite' else 'badge-neutral' }}">{{ "改寫" if edit.op == "rewrite" else "拿掉這一條" }}</span>
+      <span class="tag {{ edit.status }} badge badge-sm badge-soft {{ tag_colors[edit.status] }}">{{ labels[edit.status] }}</span>
+      <p class="muted text-base-content/65 !m-0 ml-2 flex-1 min-w-48">模型的說明：{{ edit.reason }}</p>
+    </div>
+    <div class="grid grid-cols-2 max-[760px]:grid-cols-1 gap-4 text-sm leading-relaxed mt-3">
+      <div class="min-w-0">
+        <div class="text-xs font-semibold opacity-60 mb-1">原文</div>
+        {% if edit.op == "hide" %}
+        <p class="before rounded-lg bg-base-200 p-3 !m-0 break-words"><span class="diff-del">{{ edit.before }}</span></p>
+        {% else %}
+        <p class="before rounded-lg bg-base-200 p-3 !m-0 break-words">{% for kind, part in card.diff[0] %}{% if kind == "same" %}{{ part }}{% else %}<span class="diff-{{ kind }}">{{ part }}</span>{% endif %}{% endfor %}</p>
+        {% endif %}
+      </div>
+      <div class="min-w-0">
+        <div class="text-xs font-semibold opacity-60 mb-1">改成</div>
+        {% if edit.op == "hide" %}
+        <p class="after rounded-lg bg-base-200 p-3 !m-0 break-words">這一條會從這份履歷拿掉</p>
+        {% else %}
+        <p class="after rounded-lg bg-base-200 p-3 !m-0 break-words">{% for kind, part in card.diff[1] %}{% if kind == "same" %}{{ part }}{% else %}<span class="diff-{{ kind }}">{{ part }}</span>{% endif %}{% endfor %}</p>
+        {% endif %}
+      </div>
+    </div>
+    {% if edit.op != "hide" %}
+    <p class="muted text-base-content/65 text-sm !m-0 mt-2">這條改寫新增的詞：{% if card.new_words %}{{ card.new_words|join("、") }}{% else %}沒有新增的詞{% endif %}</p>
     {% endif %}
-    <p class="muted">模型的說明：{{ edit.reason }}</p>
     {% if edit.violations %}
-    <div class="banner error">
+    <div class="banner error text-sm">
       <ul>{% for message in edit.violations %}<li>{{ message }}</li>{% endfor %}</ul>
     </div>
     {% endif %}
     {% if edit.warnings %}
-    <div class="banner warn">
+    <div class="banner warn text-sm">
       <ul>{% for message in edit.warnings %}<li>{{ message }}</li>{% endfor %}</ul>
     </div>
     {% endif %}
-    <div class="actions">
+    <div class="flex flex-wrap items-center gap-2 mt-3 justify-end">
       {% if edit.status == "pending" %}
-      <form method="post" action="{{ base }}/edits/{{ edit.id }}">
-        <input type="hidden" name="status" value="accepted">
-        <button class="button primary small" type="submit" {{ 'disabled' if edit.violations }}>接受</button>
-      </form>
-      {% if edit.violations %}<span class="muted">這條修改加進了你履歷裡沒有的內容，不能接受</span>{% endif %}
+      {% if edit.violations %}<span class="text-base-content/65 text-sm mr-auto">這條修改加進了你履歷裡沒有的內容，不能接受</span>{% endif %}
       <form method="post" action="{{ base }}/edits/{{ edit.id }}">
         <input type="hidden" name="status" value="rejected">
-        <button class="button secondary small" type="submit">拒絕</button>
+        <button class="btn btn-outline btn-sm whitespace-nowrap" type="submit">拒絕</button>
+      </form>
+      <form method="post" action="{{ base }}/edits/{{ edit.id }}">
+        <input type="hidden" name="status" value="accepted">
+        <button class="btn btn-primary btn-sm whitespace-nowrap" type="submit" {{ 'disabled' if edit.violations }}>接受</button>
       </form>
       {% else %}
       <form method="post" action="{{ base }}/edits/{{ edit.id }}">
         <input type="hidden" name="status" value="pending">
-        <button class="button secondary small" type="submit">改回待確認</button>
+        <button class="btn btn-outline btn-sm whitespace-nowrap" type="submit">改回待確認</button>
       </form>
       {% endif %}
     </div>
@@ -85,57 +121,58 @@
   {% else %}
   <p>模型認為這份履歷不用為這則職缺修改</p>
   {% endif %}
-  <p class="step-nav"><a class="button secondary" href="{{ base }}?step=4">下一步</a></p>
 </section>
 {% elif current == 4 %}
 <section id="pdf">
-  <h2>步驟四：產生 PDF <span class="progress">{{ render_progress }}</span></h2>
+  <h2 class="text-lg font-bold">步驟四：產生 PDF <span class="progress">{{ render_progress }}</span></h2>
   {{ checklist(render_checks) }}
-  <p class="muted">只有你接受的修改會套用到履歷上。</p>
-  <form method="post" action="{{ base }}/render">
-    <button class="button {{ 'secondary' if has_pdf else 'primary' }}" type="submit" {{ 'disabled' if not can_render }}>
+  <p class="text-base-content/65">只有你接受的修改會套用到履歷上。</p>
+  <form method="post" action="{{ base }}/render" class="flex flex-wrap items-center gap-3 my-3">
+    <button class="btn {{ 'btn-outline' if has_pdf else 'btn-primary' }} whitespace-nowrap" type="submit" {{ 'disabled' if not can_render }}>
       {{ "重新產生 PDF" if has_pdf else "產生 PDF" }}
     </button>
-    {% if not can_render %}<span class="muted">先決定每一條修改</span>{% endif %}
+    {% if not can_render %}<span class="text-base-content/65">先決定每一條修改</span>{% endif %}
   </form>
   {% if has_pdf %}
-  <p><a href="{{ base }}/resume.pdf" download>下載 PDF</a></p>
-  <iframe class="preview" title="履歷預覽" src="{{ base }}/resume.pdf"></iframe>
+  <p><a class="link" href="{{ base }}/resume.pdf" download>下載 PDF</a></p>
+  <iframe class="preview w-full h-[80vh] rounded-box border border-base-300 bg-base-100 mt-10" data-plat="app-preview" title="履歷預覽" src="{{ base }}/resume.pdf"></iframe>
   {% endif %}
-  <p class="step-nav">
-    <a class="button secondary" href="{{ base }}?step=3">上一步</a>
-    <a class="button secondary" href="{{ base }}?step=5">下一步</a>
+  <p class="flex gap-2 mt-6">
+    <a class="btn btn-outline btn-sm whitespace-nowrap" href="{{ base }}?step=3">上一步</a>
+    <a class="btn btn-primary btn-sm whitespace-nowrap" href="{{ base }}?step=5">下一步</a>
   </p>
 </section>
 {% else %}
 <section id="fill">
-  <h2>步驟五：填申請表 <span class="progress">{{ fill_progress }}</span></h2>
+  <h2 class="text-lg font-bold">步驟五：填申請表 <span class="progress">{{ fill_progress }}</span></h2>
   <p>工具會開一個瀏覽器視窗、幫你填好欄位並附上履歷，然後停下來。視窗上方會有一條提示列：保護開著的時候，這個頁面送不出任何東西。檢查完內容後，按提示列上的「解除保護」，再自己按網站的送出鍵。工具不會替你送出申請。做完把那個視窗關掉，這一頁就會顯示結果。</p>
   {{ checklist(fill_checks) }}
-  <form method="post" action="/profile" class="card">
-    <h3>你的基本資料</h3>
+  <form method="post" action="/profile" class="rounded-box border border-base-300 bg-base-100 shadow-sm p-4 mt-10 mb-4" data-plat="app-profile">
+    <h3 class="font-bold mb-2">你的基本資料</h3>
     <input type="hidden" name="next" value="{{ base }}?step=5">
-    <div class="grid">
-      <label>名 <input type="text" name="first_name" value="{{ profile.first_name }}"></label>
-      <label>姓 <input type="text" name="last_name" value="{{ profile.last_name }}"></label>
-      <label>Email <input type="text" name="email" value="{{ profile.email }}"></label>
-      <label>電話 <input type="text" name="phone" value="{{ profile.phone }}"></label>
-      <label>LinkedIn <input type="text" name="linkedin" value="{{ profile.linkedin }}"></label>
-      <label>GitHub <input type="text" name="github" value="{{ profile.github }}"></label>
-      <label>個人網站 <input type="text" name="website" value="{{ profile.website }}"></label>
-      <label>所在地 <input type="text" name="location" value="{{ profile.location }}"></label>
+    <div class="grid grid-cols-2 max-[760px]:grid-cols-1 gap-x-4 gap-y-1">
+      <label>名 <input class="input w-full" type="text" name="first_name" value="{{ profile.first_name }}"></label>
+      <label>姓 <input class="input w-full" type="text" name="last_name" value="{{ profile.last_name }}"></label>
+      <label>Email <input class="input w-full" type="text" name="email" value="{{ profile.email }}"></label>
+      <label>電話 <input class="input w-full" type="text" name="phone" value="{{ profile.phone }}"></label>
+      <label>LinkedIn <input class="input w-full" type="text" name="linkedin" value="{{ profile.linkedin }}"></label>
+      <label>GitHub <input class="input w-full" type="text" name="github" value="{{ profile.github }}"></label>
+      <label>個人網站 <input class="input w-full" type="text" name="website" value="{{ profile.website }}"></label>
+      <label>所在地 <input class="input w-full" type="text" name="location" value="{{ profile.location }}"></label>
     </div>
-    <button class="button secondary" type="submit">儲存基本資料</button>
+    <button class="btn btn-outline btn-sm mt-3 whitespace-nowrap" type="submit">儲存基本資料</button>
   </form>
-  <form method="post" action="{{ base }}/fill" data-busy-text="處理中，大約需要十到三十秒…">
-    <label>申請頁網址 <input type="text" name="url" value="{{ default_url }}"></label>
-    <button class="button primary" type="submit" {{ 'disabled' if not has_pdf }}>開啟瀏覽器並填表</button>
-    {% if not has_pdf %}<span class="muted">先完成步驟四產生 PDF</span>{% endif %}
+  <form method="post" action="{{ base }}/fill" data-busy-text="處理中，大約需要十到三十秒…" class="rounded-box border border-base-300 bg-base-100 shadow-sm p-4 mt-10 mb-4" data-plat="app-fill">
+    <label>申請頁網址 <input class="input w-full" type="text" name="url" value="{{ default_url }}"></label>
+    <div class="flex flex-wrap items-center gap-3 mt-3">
+      <button class="btn btn-primary whitespace-nowrap" type="submit" {{ 'disabled' if not has_pdf }}>開啟瀏覽器並填表</button>
+      {% if not has_pdf %}<span class="text-base-content/65">先完成步驟四產生 PDF</span>{% endif %}
+    </div>
   </form>
 
   {% if report %}
-  <div class="card">
-    <h3>填寫結果</h3>
+  <div class="card rounded-box border border-base-300 bg-base-100 shadow-sm p-4 !mt-10 mb-4" data-plat="app-report">
+    <h3 class="font-bold mb-2">填寫結果</h3>
     {% if report.released %}
     <p>你已經解除保護</p>
     {% else %}
@@ -148,29 +185,29 @@
     </div>
     {% endif %}
     <p>填了 {{ report.filled|length }} 個欄位：</p>
-    <ul>
+    <ul class="list-disc pl-6">
       {% for action in report.filled %}
       <li>{{ action.label }}{% if action.kind == "file" %}（履歷檔）{% endif %}</li>
       {% endfor %}
     </ul>
     {% if report.skipped %}
     <p>跳過的欄位：</p>
-    <ul>{% for item in report.skipped %}<li>{{ item }}</li>{% endfor %}</ul>
+    <ul class="list-disc pl-6">{% for item in report.skipped %}<li>{{ item }}</li>{% endfor %}</ul>
     {% endif %}
   </div>
   {% endif %}
 
-  <form method="post" action="{{ base }}/submitted">
+  <form method="post" action="{{ base }}/submitted" class="flex flex-wrap items-center gap-3 my-4">
     {% if application.submitted_at %}
     <input type="hidden" name="done" value="0">
-    <button class="button secondary" type="submit">取消已投遞的標記</button>
+    <button class="btn btn-outline btn-sm whitespace-nowrap" type="submit">取消已投遞的標記</button>
     {% else %}
     <input type="hidden" name="done" value="1">
-    <button class="button primary" type="submit" {{ 'disabled' if not has_pdf }}>我已經送出，標記為已投遞</button>
+    <button class="btn btn-primary btn-sm whitespace-nowrap" type="submit" {{ 'disabled' if not has_pdf }}>我已經送出，標記為已投遞</button>
     {% endif %}
-    <span class="muted">工具不會替你送出，也看不到你有沒有送出；這個標記只是你自己的紀錄。</span>
+    <span class="text-base-content/65">工具不會替你送出，也看不到你有沒有送出；這個標記只是你自己的紀錄。</span>
   </form>
-  <p class="step-nav"><a class="button secondary" href="{{ base }}?step=4">上一步</a></p>
+  <p class="flex gap-2 mt-6"><a class="btn btn-outline btn-sm whitespace-nowrap" href="{{ base }}?step=4">上一步</a></p>
 </section>
 {% endif %}
 {% endblock %}

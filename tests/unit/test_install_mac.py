@@ -7,6 +7,7 @@
 import contextlib
 import os
 import pty
+import re
 import select
 import shutil
 import signal
@@ -37,6 +38,8 @@ case "$*" in
   *"sync"*) [ "${FAKE_UV_FAIL:-}" = sync ] && exit 1 ;;
   *"playwright"*) [ "${FAKE_UV_FAIL:-}" = playwright ] && exit 1 ;;
   *"jobapply serve"*)
+    # FAKE_UV_SERVE_MSG：啟動時往標準錯誤印的文字（可以多行）
+    [ -n "${FAKE_UV_SERVE_MSG:-}" ] && printf '%s\\n' "$FAKE_UV_SERVE_MSG" >&2
     # FAKE_UV_HANG：留著不結束並開一個子行程，pid 寫到記錄檔
     if [ "${FAKE_UV_HANG:-}" = 1 ]; then
       [ "${FAKE_UV_IGNORE_TERM:-}" = 1 ] && trap '' TERM
@@ -152,6 +155,7 @@ class Sandbox:
                 input=stdin,
                 capture_output=True,
                 text=True,
+                errors="replace",
                 cwd=self.root,
                 timeout=timeout,
             )
@@ -247,6 +251,9 @@ def make_box(tmp_path: Path, repo_name: str) -> Sandbox:
         "TMPDIR": str(state / "tmp"),
         "FAKE_STATE": str(state),
         "FAKE_CURL_MODE": "after_uv",
+        # 真的 Mac 的終端機是 UTF-8；個別測試要別的語系再傳 LC_ALL 蓋掉
+        "LC_ALL": "en_US.UTF-8",
+        "LANG": "en_US.UTF-8",
     }
     # 保證兩支腳本呼叫到的是替身，不是真的系統指令
     for name in ("uname", "uv", "open", "curl", "security"):
@@ -331,6 +338,19 @@ def test_scripts_have_no_xtrace(name: str):
     assert "set -x" not in text
     assert "xtrace" not in text
     assert "set -u" in text
+
+
+@pytest.mark.parametrize("name", ["install_mac.sh", "launch_mac.sh"])
+def test_scripts_braces_every_variable_before_non_ascii(name: str):
+    # bash 3.2 在 UTF-8 語系下，會把變數名稱後面全形標點的第一個位元組當成名稱的一部分
+    # （印出「DATA_DIR: unbound variable」），所以 $名稱 後面不能緊接非 ASCII 字元，要寫成 ${名稱}。
+    text = (SCRIPTS / name).read_text()
+    bad = [
+        f"第 {n} 行：{line}"
+        for n, line in enumerate(text.splitlines(), 1)
+        if re.search(r"\$[A-Za-z_][A-Za-z0-9_]*[^\x00-\x7f]", line)
+    ]
+    assert bad == []
 
 
 # ---- 風險：存了空的或格式不對的金鑰 ----
@@ -527,6 +547,125 @@ def test_uninstall_deletes_the_right_keychain_entry(box: Sandbox):
     ]
 
 
+def test_uninstall_says_shortcut_removed_only_when_it_was_there(box: Sandbox):
+    install_ok(box)
+    assert box.shortcut.exists()
+    result = box.run(box.install, "--uninstall")
+    out = all_output(result)
+    assert result.returncode == 0, out
+    assert "已移除桌面的「履歷小幫手」" in out
+    assert "桌面本來就沒有" not in out
+    assert not box.shortcut.exists()
+
+
+def test_uninstall_does_not_claim_removal_when_shortcut_never_existed(box: Sandbox):
+    result = box.run(box.install, "--uninstall")
+    out = all_output(result)
+    assert result.returncode == 0, out
+    assert "已移除桌面" not in out
+    assert "桌面本來就沒有「履歷小幫手」" in out
+
+
+def test_uninstall_reports_shortcut_that_could_not_be_deleted(box: Sandbox):
+    install_ok(box)
+    desktop = box.home / "Desktop"
+    desktop.chmod(0o555)
+    try:
+        if os.access(desktop, os.W_OK):
+            pytest.skip("以 root 或可無視權限的身分在跑，桌面改成唯讀也刪得掉捷徑")
+        result = box.run(box.install, "--uninstall")
+        assert box.shortcut.exists(), "測試前提：rm 要真的失敗"
+    finally:
+        desktop.chmod(0o755)
+    out = all_output(result)
+    assert result.returncode == 1, out
+    assert "已移除桌面" not in out
+    assert "桌面的「履歷小幫手」沒有刪掉，請自己把它丟進垃圾桶。" in result.stderr
+    assert not box.keychain.exists()  # 鑰匙圈那一邊照樣做
+
+
+# ---- 風險：照訊息貼的指令找不到檔 ----
+
+
+ZSH = "/bin/zsh"
+LOCALES = ["C", "en_US.UTF-8"]
+
+
+def shells() -> list:
+    return [
+        BASH,
+        pytest.param(
+            ZSH,
+            marks=pytest.mark.skipif(
+                not Path(ZSH).exists(), reason="這台機器沒有 /bin/zsh，跳過 zsh 那一段"
+            ),
+        ),
+    ]
+
+
+def command_line(out: str) -> str:
+    """訊息裡提到安裝腳本的那一行（只能有一行）。"""
+    lines = [ln for ln in out.splitlines() if "bash " in ln and "install_mac.sh" in ln]
+    assert len(lines) == 1, out
+    return lines[0]
+
+
+def printed_install_command(box: Sandbox, locale: str) -> str:
+    return command_line(all_output(install_ok(box, LC_ALL=locale)))
+
+
+def printed_reinstall_command(box: Sandbox, locale: str) -> str:
+    result = box.run(box.launch, LC_ALL=locale)
+    assert result.returncode == 1
+    return command_line(all_output(result))
+
+
+def assert_own_line(command: str) -> None:
+    assert command.startswith("bash "), f"指令要自己佔一行：{command}"
+
+
+@pytest.mark.parametrize("shell", shells())
+@pytest.mark.parametrize("locale", LOCALES)
+def test_install_final_message_command_works_from_any_directory(
+    box_cn: Sandbox, locale: str, shell: str
+):
+    command = printed_install_command(box_cn, locale)
+    assert str(box_cn.repo / "scripts" / "install_mac.sh") in command  # 中文路徑原樣
+    assert_own_line(command)
+    assert command.endswith(" --uninstall"), command
+    result = box_cn._run([shell, "-c", command], "", 60, {"LC_ALL": locale})
+    assert result.returncode == 0, command + "\n" + all_output(result)
+    assert not box_cn.keychain.exists()
+    assert not box_cn.shortcut.exists()
+
+
+@pytest.mark.parametrize("shell", shells())
+@pytest.mark.parametrize("locale", LOCALES)
+def test_launch_reinstall_hint_works_from_any_directory(box_cn: Sandbox, locale: str, shell: str):
+    command = printed_reinstall_command(box_cn, locale)
+    assert str(box_cn.repo / "scripts" / "install_mac.sh") in command  # 中文路徑原樣
+    assert_own_line(command)
+    result = box_cn._run([shell, "-c", command], KEY + "\n", 60, {"LC_ALL": locale})
+    assert result.returncode == 0, command + "\n" + all_output(result)
+    assert box_cn.keychain.read_text() == KEY
+
+
+@pytest.mark.parametrize("shell", shells())
+def test_printed_commands_fall_back_to_escaping_when_path_has_dollar(tmp_path: Path, shell: str):
+    box = make_box(tmp_path, "my $repo")
+    reinstall = printed_reinstall_command(box, "en_US.UTF-8")
+    install = printed_install_command(box, "en_US.UTF-8")
+    for command in (install, reinstall):
+        assert_own_line(command)
+        assert not command.startswith('bash "'), command  # 有 $ 就不能用雙引號包
+    result = box._run([shell, "-c", install], "", 60, {})
+    assert result.returncode == 0, install + "\n" + all_output(result)
+    assert not box.keychain.exists()
+    result = box._run([shell, "-c", reinstall], KEY + "\n", 60, {})
+    assert result.returncode == 0, reinstall + "\n" + all_output(result)
+    assert box.keychain.read_text() == KEY
+
+
 # ---- 風險：在不是 Mac 的機器上亂裝 ----
 
 
@@ -557,7 +696,9 @@ def test_install_without_uv_prints_official_command(box: Sandbox):
 
 def shortcut_roundtrip(sandbox: Sandbox):
     install_ok(sandbox)
-    lines = sandbox.shortcut.read_text().splitlines()
+    # UTF-8 語系下 bash 3.2 的 %q 會把一個中文字拆成「原始位元組加八進位跳脫」，檔案不是合法的
+    # UTF-8，但 shell 照樣讀得回原來的路徑（下面真的執行它）；所以用位元組讀、不能直接 read_text。
+    lines = sandbox.shortcut.read_bytes().decode(errors="replace").splitlines()
     assert lines[0] == "#!/bin/bash"
     assert lines[1].startswith("exec ")
     assert [ln for ln in lines[2:] if ln.strip()] == []
@@ -673,6 +814,72 @@ def test_install_does_not_echo_key_on_a_terminal(box: Sandbox):
     assert box.keychain.read_text() == KEY  # 金鑰確實是從終端機讀進去的
 
 
+@pytest.mark.parametrize(
+    ("sig", "code"),
+    [(signal.SIGINT, 130), (signal.SIGTERM, 143), (signal.SIGHUP, 129)],
+)
+def test_install_interrupted_while_reading_key_restores_echo(box: Sandbox, sig, code: int):
+    master, slave = pty.openpty()  # slave 留著到最後，終端機的設定才讀得到
+    proc = subprocess.Popen(
+        [BASH, str(box.install)],
+        stdin=slave,
+        stdout=slave,
+        stderr=slave,
+        env=box.env,
+        cwd=box.root,
+        start_new_session=True,
+    )
+    try:
+        screen = b""
+        deadline = time.monotonic() + 40
+        while "請貼上".encode() not in screen:
+            assert time.monotonic() < deadline, "沒有等到金鑰提示"
+            if select.select([master], [], [], 0.1)[0]:
+                screen += os.read(master, 4096)
+        assert wait_until(lambda: not termios.tcgetattr(master)[3] & termios.ECHO, 5), (
+            "讀金鑰時回顯沒關"
+        )
+        proc.send_signal(sig)
+        proc.wait(timeout=20)
+        echo_flag = termios.tcgetattr(master)[3] & termios.ECHO
+    finally:
+        if proc.poll() is None:
+            os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait()
+        os.close(master)
+        os.close(slave)
+    assert echo_flag, "被中斷之後終端機還停在不回顯"
+    assert proc.returncode == code
+    assert not box.called("security")
+
+
+SELF_CHECK_LINES = "\n".join(f"服務輸出第{n:02d}行" for n in range(1, 26))
+
+
+def test_self_check_failure_prints_tail_of_service_output_before_message(box: Sandbox):
+    result = box.run(
+        box.install,
+        stdin=KEY + "\n",
+        FAKE_CURL_MODE="down",
+        FAKE_UV_SERVE_MSG=SELF_CHECK_LINES,
+        FAKE_UV_SERVE_EXIT="3",
+    )
+    err = result.stderr
+    assert result.returncode == 1, all_output(result)
+    assert "服務輸出第25行" in err, err
+    assert "服務輸出第06行" in err
+    assert "服務輸出第05行" not in err  # 只印最後 20 行
+    assert err.index("服務輸出第25行") < err.index("自我檢查沒通過")
+    assert KEY not in all_output(result)
+    assert list((box.state / "tmp").iterdir()) == []  # 線索檔跟暫時資料夾一起刪掉
+
+
+def test_self_check_success_does_not_print_service_output(box: Sandbox):
+    result = install_ok(box, FAKE_UV_SERVE_MSG=SELF_CHECK_LINES)
+    assert "服務輸出第" not in all_output(result)
+    assert list((box.state / "tmp").iterdir()) == []
+
+
 def test_install_self_check_failure_exits_1_and_keeps_install(box: Sandbox):
     result = box.run(box.install, stdin=KEY + "\n", FAKE_CURL_MODE="down")
     assert result.returncode == 1
@@ -731,6 +938,42 @@ def test_install_interrupted_during_self_check_cleans_up(box: Sandbox, sig):
     assert list((box.state / "tmp").iterdir()) == []
 
 
+def signal_during_cleanup(proc: subprocess.Popen, first, second) -> None:
+    """先送 first；之後每隔一小段再送 second，直到腳本結束。
+
+    假服務不理 TERM 時，清理要等約 2 秒才補 KILL，所以這些 second 都落在清理的等待期間。
+    """
+    proc.send_signal(first)
+    deadline = time.monotonic() + 30
+    while proc.poll() is None and time.monotonic() < deadline:
+        time.sleep(0.15)
+        if proc.poll() is None:
+            proc.send_signal(second)
+
+
+@pytest.mark.parametrize("second", [signal.SIGTERM, signal.SIGHUP])
+def test_install_signalled_twice_during_cleanup_still_cleans_up(box: Sandbox, second):
+    proc = box.popen(box.install, FAKE_UV_HANG="1", FAKE_UV_IGNORE_TERM="1", FAKE_CURL_MODE="down")
+    try:
+        proc.stdin.write(KEY + "\n")
+        proc.stdin.close()
+        assert wait_until(lambda: len(box.service_pids()) == 2), "服務沒有啟動"
+        signal_during_cleanup(proc, signal.SIGTERM, second)
+        proc.communicate(timeout=30)
+    finally:
+        if proc.poll() is None:
+            os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait()
+    pids = box.service_pids()
+    assert all_dead(pids), [p for p in pids if alive(p)]
+    assert list((box.state / "tmp").iterdir()) == []
+    # 自我檢查迴圈停在前景的 sleep 或 curl 時，bash 等它結束才跑 trap；這時第一個 TERM 與
+    # 緊接著的第二個訊號都排著，bash 照訊號編號由小到大跑，所以離開碼可能是 HUP 的 129。
+    # 保證只有「清理一定做完」，離開碼是 TERM 的 143 或第二個訊號對應的碼。
+    second_code = 128 + second
+    assert proc.returncode in (143, second_code)
+
+
 # ---- 啟動腳本自己被結束：它啟動的服務要跟著停 ----
 
 
@@ -779,16 +1022,35 @@ def test_launch_stops_service_that_ignores_term(box: Sandbox):
         finish_launch(proc)
 
 
+@pytest.mark.parametrize("second", [signal.SIGTERM, signal.SIGHUP])
+def test_launch_signalled_twice_during_cleanup_still_stops_service(box: Sandbox, second):
+    proc = start_launch_serving(box, FAKE_UV_IGNORE_TERM="1")
+    try:
+        signal_during_cleanup(proc, signal.SIGTERM, second)
+        try:
+            proc.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            pytest.fail("連送兩次訊號後啟動腳本沒有結束")
+        pids = box.service_pids()
+        assert all_dead(pids), [p for p in pids if alive(p)]
+        assert proc.returncode == 143  # 離開碼是第一個訊號的
+    finally:
+        finish_launch(proc)
+
+
 def test_launch_already_running_does_not_kill_anything(box: Sandbox):
     box.keychain.write_text(KEY)
-    bystander = subprocess.Popen(["sleep", "300"], start_new_session=True)
+    # 看起來像服務的旁觀者：指令列含 jobapply serve（它是別人開的，不是這支腳本開的）
+    bystander = subprocess.Popen(
+        [BASH, "-c", "sleep 300; true # jobapply serve --port 8765"], start_new_session=True
+    )
     try:
         result = box.run(box.launch, FAKE_CURL_MODE="up")
         assert result.returncode == 0, all_output(result)
         assert not box.called("uv")
         assert alive(bystander.pid), "服務已在跑的那條路不該去殺別人的行程"
     finally:
-        bystander.kill()
+        os.killpg(bystander.pid, signal.SIGKILL)  # 連它的 sleep 一起收掉
         bystander.wait()
 
 

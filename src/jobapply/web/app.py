@@ -27,6 +27,7 @@ from jobapply import companies as company_list
 from jobapply import fill as fill_mod
 from jobapply import guard, jobs, match, outline, pipeline, render, resume_import, tailor
 from jobapply.companies import Fetcher
+from jobapply.discover import Lister
 from jobapply.fill import FillReport, Profile
 from jobapply.llm import LLM, LLMError
 from jobapply.models import Application, Company, Edit, Job, Pending, RunState
@@ -323,6 +324,7 @@ def create_app(
     screen_llm: LLM | None = None,
     spawn: Spawn = spawn_thread,
     seed: list[Company] | None = None,
+    lister: Lister | None = None,
 ) -> FastAPI:
     store.seed_companies(company_list.load_seed() if seed is None else seed)
     run_filler = filler or default_filler
@@ -846,7 +848,7 @@ def create_app(
         """照這組條件從公司表裡啟用的公司抓職缺、存下符合的，並記下條件與時間給「更新職缺」用。"""
         if not store.list_companies(enabled_only=True):
             raise UserError("沒有啟用的公司。", **form)
-        found, failures = company_list.fetch_all(store, fetcher, _now)
+        found, failures = company_list.fetch_all(store, fetcher, _now, lister=lister)
         kept = jobs.filter_jobs(
             found,
             california=form["california"],
@@ -911,6 +913,7 @@ def create_app(
                 settings=settings,
                 now=_now,
                 report=lambda state: None,  # 每個階段 run_once 已經存進 meta
+                lister=lister,
             )
         except Exception as exc:  # 不管出什麼錯，狀態都不能停在 running
             crashed = pipeline.load_state(store).model_copy(

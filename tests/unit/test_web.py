@@ -15,6 +15,7 @@ from pypdf import PdfWriter
 
 from jobapply import fill as fill_mod
 from jobapply import pipeline, resume_import
+from jobapply.discover import Listing, to_job
 from jobapply.fill import FillAction, FillReport, Profile
 from jobapply.jobs import JobSourceError
 from jobapply.llm import FakeLLM, LLMError, demo_llm
@@ -143,6 +144,109 @@ def test_unticking_sponsorship_is_remembered_by_the_jobs_form(
     assert "checked" in boxes["california"]
     assert "checked" not in boxes["remote"]
     assert "checked" not in boxes["sponsorship"]
+
+
+def listed(title: str = "Listed Only Engineer", **overrides: object) -> Listing:
+    fields = {
+        "company": "Acme Robotics",
+        "title": title,
+        "url": "https://acme.wd1.myworkdayjobs.com/en-US/careers/job/Irvine/Engineer_R1",
+        "locations": ["San Francisco, CA"],
+        "list_name": "simplify-new-grad",
+    }
+    return Listing.model_validate(fields | overrides)
+
+
+def test_fetch_shows_jobs_that_only_have_a_link(
+    store: Store, tmp_path: Path, rec: Recorder
+) -> None:
+    client = make_client(
+        store,
+        tmp_path,
+        rec,
+        fetcher=lambda source, board: [],
+        lister=lambda: ([listed()], []),
+    )
+
+    page = client.post("/jobs/fetch", data={"california": "on", "remote": "on"})
+
+    assert "Listed Only Engineer" in page.text
+    assert "還沒有內文" in page.text
+    assert [job.source for job in store.list_jobs()] == ["list"]
+
+
+def test_refresh_reads_the_list_again(store: Store, tmp_path: Path, rec: Recorder) -> None:
+    client = make_client(
+        store,
+        tmp_path,
+        rec,
+        fetcher=lambda source, board: [],
+        lister=lambda: ([listed()], []),
+    )
+    store.set_meta("last_fetch", json.dumps(LAST_FETCH))
+
+    page = client.post("/jobs/refresh")
+
+    assert "Listed Only Engineer" in page.text
+    assert len(store.list_jobs()) == 1
+
+
+def test_job_without_content_has_no_tailor_button_but_keeps_the_link(
+    store: Store, tmp_path: Path, rec: Recorder
+) -> None:
+    client = make_client(store, tmp_path, rec)
+    store.upsert_jobs([to_job(listed()), make_job_with_content()])
+
+    page = client.get("/jobs").text
+
+    rows = re.findall(r"<tr class=\"align-top\">.*?</tr>", page, re.S)
+    (bare_row,) = [row for row in rows if "Listed Only Engineer" in row]
+    (full_row,) = [row for row in rows if "Engineer With Content" in row]
+    assert "還沒有內文" in bare_row
+    assert 'name="job_id"' not in bare_row
+    assert 'href="https://acme.wd1.myworkdayjobs.com' in bare_row
+    assert "還沒有內文" not in full_row
+    assert 'name="job_id"' in full_row
+
+
+def make_job_with_content() -> Job:
+    return Job(
+        id="g1",
+        source="greenhouse",
+        company="Acme",
+        title="Engineer With Content",
+        description=POSTING,
+        url="https://boards.greenhouse.io/acme/jobs/1",
+    )
+
+
+@pytest.mark.parametrize(
+    ("status", "text"),
+    [("blocked", "內文被網站擋下"), ("no_data", "讀不到內文"), ("error", "讀不到內文")],
+)
+def test_job_without_content_says_why(
+    client: TestClient, store: Store, status: str, text: str
+) -> None:
+    store.upsert_jobs([to_job(listed()).model_copy(update={"content_status": status})])
+
+    assert text in client.get("/jobs").text
+
+
+def test_run_reads_the_list_too(store: Store, tmp_path: Path, rec: Recorder) -> None:
+    store.save_resume(RESUME)
+    store.save_outline(ResumeOutline(skills=["python"], target_roles=["engineer"]))
+    client = make_client(
+        store,
+        tmp_path,
+        rec,
+        fetcher=lambda source, board: [],
+        lister=lambda: ([listed()], []),
+        spawn=lambda task: task(),
+    )
+
+    client.post("/run")
+
+    assert [job.source for job in store.list_jobs()] == ["list"]
 
 
 def make_application(client: TestClient, store: Store, title: str = "Engineer") -> str:

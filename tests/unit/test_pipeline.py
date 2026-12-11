@@ -5,6 +5,7 @@ from pathlib import Path
 import pytest
 
 from jobapply import pipeline
+from jobapply.discover import Listing, to_job
 from jobapply.jobs import JobSourceError
 from jobapply.llm import FakeLLM, LLMError, demo_llm
 from jobapply.match import Rating, RatingBatch
@@ -115,6 +116,41 @@ def test_tailors_only_the_five_best_passing_jobs(store: Store) -> None:
         "j4",
     ]
     assert {a.status for a in applications} == {"tailored"}
+
+
+def test_jobs_without_content_are_stored_but_never_sent_to_the_model(store: Store) -> None:
+    listed = Listing(
+        company="Acme Robotics",
+        title="Listed Only Engineer",
+        url="https://acme.wd1.myworkdayjobs.com/en-US/careers/job/Irvine/Engineer_R1",
+        locations=["San Francisco, CA"],
+        list_name="simplify-new-grad",
+    )
+    asked: list[str] = []
+
+    def rate(system: str, user: str) -> RatingBatch:
+        asked.extend(re.findall(r"^--- job_id: (.+)$", user, re.MULTILINE))
+        return RatingBatch(ratings=[])
+
+    state, _ = go(
+        store,
+        fetching(make_job("j1")),
+        FakeLLM({RatingBatch: rate}),
+        lister=lambda: ([listed], []),
+    )
+
+    stored = {job.id: job for job in store.list_jobs()}
+    assert to_job(listed).id in stored
+    assert asked == ["j1"]
+    assert state.fetched == 2
+    assert state.candidates == 1
+
+
+def test_run_without_a_lister_reads_no_list(store: Store) -> None:
+    state, _ = go(store, fetching(make_job("j1")), screener_giving({"j1": PASSING[0]}))
+
+    assert state.fetched == 1
+    assert [job.source for job in store.list_jobs()] == ["greenhouse"]
 
 
 def test_blocked_jobs_get_no_proposal(store: Store) -> None:

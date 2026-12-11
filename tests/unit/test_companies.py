@@ -2,9 +2,11 @@ import threading
 from collections.abc import Iterator
 from pathlib import Path
 
+import httpx
 import pytest
 
 from jobapply import companies
+from jobapply.discover import Listing, to_job
 from jobapply.jobs import JobSourceError
 from jobapply.models import Company, Job
 from jobapply.store import Store
@@ -182,3 +184,220 @@ def test_companies_are_fetched_in_parallel(store: Store) -> None:
 
     assert [job.id for job in found] == ["acme:1", "beta:1"]
     assert failures == []
+
+
+# 公開清單
+
+GREENHOUSE_URL = "https://boards.greenhouse.io/acme/jobs/1"
+WORKDAY_URL = "https://acme.wd1.myworkdayjobs.com/en-US/careers/job/Irvine/Engineer_R1"
+
+
+def listing_of(url: str, **overrides: str) -> Listing:
+    fields = {
+        "company": "Acme Robotics",
+        "title": "Software Engineer, New Grad",
+        "url": url,
+        "list_name": "simplify-new-grad",
+    }
+    return Listing.model_validate(fields | overrides)
+
+
+def listing_jobs(found: list[Job]) -> list[Job]:
+    return [job for job in found if job.source == "list"]
+
+
+@pytest.fixture
+def bare(tmp_path: Path) -> Iterator[Store]:
+    """沒有任何公司的資料庫：公司都要靠清單補進來。"""
+    s = Store(tmp_path / "bare.sqlite")
+    yield s
+    s.close()
+
+
+class Asked:
+    """假的 fetcher：記下被問過哪些（來源, 代號）。"""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, str]] = []
+
+    def __call__(self, source: str, board: str) -> list[Job]:
+        self.calls.append((source, board))
+        return [job_of(board)]
+
+
+def lister_of(*listings: Listing, failures: list[str] | None = None):
+    return lambda: (list(listings), failures or [])
+
+
+def test_listed_greenhouse_company_is_added_and_then_fetched(bare: Store) -> None:
+    asked = Asked()
+
+    found, failures = companies.fetch_all(
+        bare, asked, now, lister=lister_of(listing_of(GREENHOUSE_URL))
+    )
+
+    assert [(c.source, c.board) for c in bare.list_companies()] == [("greenhouse", "acme")]
+    row = company_row(bare, "acme")
+    assert (row.name, row.tags, row.enabled) == ("Acme Robotics", ["discovered"], True)
+    assert asked.calls == [("greenhouse", "acme")]
+    assert [job.id for job in found if job.source != "list"] == ["acme:1"]
+    assert failures == []
+
+
+def test_listed_company_is_not_stored_again_as_a_list_job(bare: Store) -> None:
+    found, _ = companies.fetch_all(bare, Asked(), now, lister=lister_of(listing_of(GREENHOUSE_URL)))
+
+    assert listing_jobs(found) == []
+
+
+def test_other_systems_become_list_jobs_without_content(bare: Store) -> None:
+    found, _ = companies.fetch_all(bare, Asked(), now, lister=lister_of(listing_of(WORKDAY_URL)))
+
+    (job,) = listing_jobs(found)
+    assert (job.url, job.description, job.company) == (WORKDAY_URL, "", "Acme Robotics")
+    assert bare.list_companies() == []
+
+
+def test_own_domain_with_gh_jid_becomes_a_list_job(bare: Store) -> None:
+    url = "https://jobs.example.com/careers?gh_jid=77"
+
+    found, _ = companies.fetch_all(bare, Asked(), now, lister=lister_of(listing_of(url)))
+
+    assert [job.url for job in listing_jobs(found)] == [url]
+    assert bare.list_companies() == []
+
+
+def test_unusable_board_name_does_not_raise_and_becomes_a_list_job(bare: Store) -> None:
+    url = "https://jobs.ashbyhq.com/Acme%20Robotics/abc"
+
+    found, failures = companies.fetch_all(bare, Asked(), now, lister=lister_of(listing_of(url)))
+
+    assert bare.list_companies() == []
+    assert [job.url for job in listing_jobs(found)] == [url]
+    assert failures == []
+
+
+def test_disabled_company_stays_disabled_and_is_not_fetched(bare: Store) -> None:
+    bare.save_company(Company(source="lever", board="acme", name="Mine", enabled=False))
+    asked = Asked()
+
+    companies.fetch_all(
+        bare, asked, now, lister=lister_of(listing_of("https://jobs.lever.co/acme/abc"))
+    )
+
+    row = company_row(bare, "acme")
+    assert (row.enabled, row.name) == (False, "Mine")
+    assert asked.calls == []
+
+
+def test_add_discovered_counts_new_companies_once_per_batch(bare: Store) -> None:
+    bare.save_company(Company(source="lever", board="old", name="Old Co"))
+    batch = [
+        listing_of(GREENHOUSE_URL),
+        listing_of("https://boards.greenhouse.io/acme/jobs/2", title="Other"),
+        listing_of("https://jobs.lever.co/old/x"),
+        listing_of("https://jobs.ashbyhq.com/zed/y", company="Zed Co"),
+        listing_of(WORKDAY_URL),
+    ]
+
+    added = companies.add_discovered(bare, batch)
+
+    assert added == 2
+    assert sorted((c.source, c.board) for c in bare.list_companies()) == [
+        ("ashby", "zed"),
+        ("greenhouse", "acme"),
+        ("lever", "old"),
+    ]
+    assert companies.add_discovered(bare, batch) == 0
+
+
+def old_list_job(**overrides: object) -> Job:
+    return to_job(listing_of(WORKDAY_URL)).model_copy(update=overrides)
+
+
+def test_refetch_keeps_content_found_earlier(bare: Store) -> None:
+    bare.upsert_jobs(
+        [
+            old_list_job(
+                description="Build robots",
+                content_status="ok",
+                salary_min=100,
+                salary_max=120,
+                salary_text="$100-120",
+                sponsorship="yes",
+            )
+        ]
+    )
+
+    found, _ = companies.fetch_all(bare, Asked(), now, lister=lister_of(listing_of(WORKDAY_URL)))
+
+    (job,) = listing_jobs(found)
+    assert job.description == "Build robots"
+    assert (job.content_status, job.salary_min, job.salary_max) == ("ok", 100, 120)
+    assert (job.salary_text, job.sponsorship) == ("$100-120", "yes")
+
+
+def test_refetch_keeps_the_record_of_being_blocked(bare: Store) -> None:
+    bare.upsert_jobs([old_list_job(content_status="blocked", content_note="HTTP 403")])
+
+    found, _ = companies.fetch_all(bare, Asked(), now, lister=lister_of(listing_of(WORKDAY_URL)))
+
+    (job,) = listing_jobs(found)
+    assert (job.description, job.content_status, job.content_note) == ("", "blocked", "HTTP 403")
+
+
+def test_keep_content_without_an_old_job_returns_the_new_one() -> None:
+    new = to_job(listing_of(WORKDAY_URL))
+
+    assert companies.keep_content(new, None) == new
+
+
+def test_keep_content_prefers_the_new_sponsorship_when_it_is_known() -> None:
+    new = to_job(listing_of(WORKDAY_URL, sponsorship="no"))
+    old = old_list_job(description="Build robots", sponsorship="yes")
+
+    assert companies.keep_content(new, old).sponsorship == "no"
+
+
+def test_keep_content_fills_an_unknown_sponsorship_from_the_old_job() -> None:
+    new = to_job(listing_of(WORKDAY_URL))
+    old = old_list_job(description="Build robots", sponsorship="yes", content_status="ok")
+
+    kept = companies.keep_content(new, old)
+
+    assert kept.sponsorship == "yes"
+    assert (kept.description, kept.content_status) == ("Build robots", "ok")
+
+
+def test_failing_list_does_not_stop_the_company_fetch(store: Store) -> None:
+    def lister() -> tuple[list[Listing], list[str]]:
+        raise httpx.ConnectError("no route")
+
+    found, failures = companies.fetch_all(store, Asked(), now, lister=lister)
+
+    assert [job.id for job in found] == ["acme:1", "beta:1", "cobalt:1"]
+    assert len(failures) == 1
+    assert failures[0].startswith("公開清單：")
+
+
+def test_list_failures_come_first_and_list_jobs_come_last(store: Store) -> None:
+    def fetcher(source: str, board: str) -> list[Job]:
+        if board == "beta":
+            raise JobSourceError("HTTP 503")
+        return [job_of(board)]
+
+    found, failures = companies.fetch_all(
+        store, fetcher, now, lister=lister_of(listing_of(WORKDAY_URL), failures=["x：HTTP 500"])
+    )
+
+    assert [job.id for job in found][:2] == ["acme:1", "cobalt:1"]
+    assert found[-1].source == "list"
+    assert len(found) == 3
+    assert failures == ["x：HTTP 500", "Beta Labs（lever:beta）：HTTP 503"]
+
+
+def test_without_a_lister_no_list_jobs_are_added(bare: Store) -> None:
+    found, failures = companies.fetch_all(bare, Asked(), now)
+
+    assert (found, failures) == ([], [])
+    assert bare.list_companies() == []

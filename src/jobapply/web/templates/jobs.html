@@ -94,7 +94,12 @@
     {% for job in jobs %}
     <tr class="align-top">
       <td class="wrap-anywhere">{{ job.company }}</td>
-      <td class="wrap-anywhere font-medium">{{ job.title }}</td>
+      <td class="wrap-anywhere font-medium">
+        <div>{{ job.title }}</div>
+        {% if not job.description %}
+        <div class="text-xs font-normal text-base-content/65">{{ {"blocked": "內文被網站擋下", "no_data": "讀不到內文", "error": "讀不到內文"}.get(job.content_status, "還沒有內文") }}</div>
+        {% endif %}
+      </td>
       <td class="wrap-anywhere">{{ job.location or "—" }}</td>
       <td class="wrap-anywhere">
         <div>{{ job.salary_text or "—" }}</div>
@@ -105,10 +110,12 @@
           {% if job.url.startswith(("http://", "https://")) %}
           <a class="link" href="{{ job.url }}" target="_blank" rel="noopener noreferrer">原文</a>
           {% else %}—{% endif %}
+          {% if job.description %}
           <form method="post" action="/applications" data-busy-text="處理中，大約需要十到三十秒…">
             <input type="hidden" name="job_id" value="{{ job.id }}">
             <button class="btn btn-primary btn-xs whitespace-nowrap" type="submit">針對這則改履歷</button>
           </form>
+          {% endif %}
         </div>
       </td>
     </tr>

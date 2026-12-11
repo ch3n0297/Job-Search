@@ -1,6 +1,7 @@
 """SQLite 儲存層：資料以 JSON 存在文字欄位。"""
 
 import functools
+import json
 import sqlite3
 import threading
 from collections.abc import Callable
@@ -8,7 +9,7 @@ from pathlib import Path
 from typing import Concatenate
 
 from jobapply.fill import Profile
-from jobapply.models import Application, Job, MatchScore, Pending, ResumeOutline
+from jobapply.models import Application, Company, Job, MatchScore, Pending, ResumeOutline
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS resume (
@@ -33,7 +34,34 @@ CREATE TABLE IF NOT EXISTS matches (
     data TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS companies (
+    source TEXT NOT NULL,
+    board TEXT NOT NULL,
+    name TEXT NOT NULL,
+    tags TEXT NOT NULL,
+    enabled INTEGER NOT NULL,
+    fetched_at TEXT,
+    job_count INTEGER,
+    last_error TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (source, board)
+);
 """
+
+_UPSERT_COMPANY = (
+    "INSERT INTO companies (source, board, name, tags, enabled) VALUES (?, ?, ?, ?, ?) "
+    "ON CONFLICT(source, board) DO UPDATE SET "
+    "name = excluded.name, tags = excluded.tags, enabled = excluded.enabled"
+)
+
+
+def _company_row(company: Company) -> tuple[str, str, str, str, int]:
+    return (
+        company.source,
+        company.board,
+        company.name,
+        json.dumps(company.tags),
+        int(company.enabled),
+    )
 
 
 def _locked[**P, R](
@@ -182,6 +210,71 @@ class Store:
     def clear_pending(self) -> None:
         with self._conn:
             self._conn.execute("DELETE FROM meta WHERE key = 'pending_extract'")
+
+    @_locked
+    def list_companies(self, enabled_only: bool = False) -> list[Company]:
+        where = " WHERE enabled = 1" if enabled_only else ""
+        rows = self._conn.execute(
+            "SELECT source, board, name, tags, enabled, fetched_at, job_count, last_error "
+            f"FROM companies{where} ORDER BY name COLLATE NOCASE, source, board"
+        ).fetchall()
+        return [
+            Company(
+                source=source,
+                board=board,
+                name=name,
+                tags=json.loads(tags),
+                enabled=bool(enabled),
+                fetched_at=fetched_at,
+                job_count=job_count,
+                last_error=last_error,
+            )
+            for source, board, name, tags, enabled, fetched_at, job_count, last_error in rows
+        ]
+
+    @_locked
+    def save_company(self, company: Company) -> None:
+        with self._conn:
+            self._conn.execute(_UPSERT_COMPANY, _company_row(company))
+
+    @_locked
+    def set_company_enabled(self, source: str, board: str, enabled: bool) -> bool:
+        with self._conn:
+            cursor = self._conn.execute(
+                "UPDATE companies SET enabled = ? WHERE source = ? AND board = ?",
+                (int(enabled), source, board),
+            )
+        return cursor.rowcount > 0
+
+    @_locked
+    def record_fetch(
+        self, source: str, board: str, *, at: str, job_count: int | None = None, error: str = ""
+    ) -> None:
+        with self._conn:
+            if error:
+                self._conn.execute(
+                    "UPDATE companies SET last_error = ? WHERE source = ? AND board = ?",
+                    (error, source, board),
+                )
+            else:
+                self._conn.execute(
+                    "UPDATE companies SET fetched_at = ?, job_count = ?, last_error = '' "
+                    "WHERE source = ? AND board = ?",
+                    (at, job_count, source, board),
+                )
+
+    @_locked
+    def seed_companies(self, companies: list[Company]) -> int:
+        with self._conn:
+            if self._conn.execute("SELECT 1 FROM companies LIMIT 1").fetchone() is not None:
+                return 0
+            self._conn.executemany(_UPSERT_COMPANY, [_company_row(c) for c in companies])
+        return len(companies)
+
+    @_locked
+    def last_fetched_at(self) -> str | None:
+        row = self._conn.execute("SELECT MAX(fetched_at) FROM companies").fetchone()
+        return row[0]
 
     @_locked
     def close(self) -> None:

@@ -1,8 +1,8 @@
 """所有模組共用的資料模型。"""
 
-from typing import Any, Literal, Self
+from typing import Annotated, Any, Literal, Self
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, StringConstraints, model_validator
 
 from jobapply.fill import Profile
 
@@ -60,6 +60,19 @@ class Pending(BaseModel):
     source_name: str
     dropped: list[str] = []  # 這次匯入沒有採用的值，重畫匯入頁時要再顯示
     completed: list[str] = []  # 這次匯入補出來的值，寫成「欄位：原文 → 存下的值」
+
+
+class Company(BaseModel):
+    """公司表的一列：哪個徵才系統、代號（會放進網址）、顯示名稱與上次抓取的結果。"""
+
+    source: Literal["greenhouse", "lever", "ashby"]
+    board: Annotated[str, StringConstraints(strip_whitespace=True, pattern=r"^[A-Za-z0-9._-]+$")]
+    name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+    tags: list[str] = []
+    enabled: bool = True
+    fetched_at: str | None = None
+    job_count: int | None = None
+    last_error: str = ""
 
 
 class Job(BaseModel):

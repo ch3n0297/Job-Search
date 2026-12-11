@@ -22,7 +22,7 @@ from jobapply import fill, render
 from jobapply.fill import FillReport, Profile
 from jobapply.jobs import JobSourceError
 from jobapply.llm import FakeLLM, demo_llm
-from jobapply.models import Job
+from jobapply.models import Company, Job
 from jobapply.store import Store
 from jobapply.web.app import create_app
 
@@ -53,6 +53,10 @@ def make_job(board: str, title: str) -> Job:
         url=f"https://example.com/{board}/{title}",
         description="We build things.",
     )
+
+
+def company(board: str) -> Company:
+    return Company(source="greenhouse", board=board, name=board.capitalize())
 
 
 def fake_fetcher(source: str, board: str) -> list[Job]:
@@ -145,6 +149,7 @@ def start_app(tmp_path: Path) -> Iterator[Callable[..., str]]:
             "fetcher": fake_fetcher,
             "pdf_renderer": render.to_pdf,
             "filler": fill_headless,
+            "seed": [company("acme")],
         } | overrides
         app = create_app(store, options.pop("llm"), tmp_path / f"data{n}", **options)
         sock = socket.socket()
@@ -384,7 +389,7 @@ def test_violating_edit_cannot_be_accepted(start_app: Callable[..., str], page: 
     assert "99.9" not in text
 
 
-def test_find_jobs_from_boards_lists_failed_boards(
+def test_find_jobs_from_companies_lists_failed_companies(
     start_app: Callable[..., str], page: Page
 ) -> None:
     def flaky(source: str, board: str) -> list[Job]:
@@ -392,14 +397,15 @@ def test_find_jobs_from_boards_lists_failed_boards(
             raise JobSourceError(f"{source}:{board} 回應 HTTP 500")
         return fake_fetcher(source, board)
 
-    base = start_app(fetcher=flaky)
+    seed = [company("acme"), company("broken"), company("beta")]
+    base = start_app(fetcher=flaky, seed=seed)
     page.goto(f"{base}/jobs")
-    page.get_by_label("看板清單").fill("greenhouse:acme\ngreenhouse:broken\ngreenhouse:beta")
+    expect(page.get_by_text("會從名單裡啟用的 3 家公司抓")).to_be_visible()
     page.get_by_role("button", name="找職缺").click()
 
-    expect(page.get_by_text("這次從看板讀到 4 則")).to_be_visible()
-    expect(page.get_by_text("這幾個看板失敗了")).to_be_visible()
-    failure = "greenhouse:broken：greenhouse:broken 回應 HTTP 500"
+    expect(page.get_by_text("這次從公司名單讀到 4 則")).to_be_visible()
+    expect(page.get_by_text("這幾家公司失敗了")).to_be_visible()
+    failure = "Broken（greenhouse:broken）：greenhouse:broken 回應 HTTP 500"
     expect(page.get_by_text(failure)).to_be_visible()
     rows = page.locator("tbody tr").all_inner_texts()
     assert len(rows) == 4
@@ -418,14 +424,12 @@ def test_filter_page_and_refresh_saved_jobs(start_app: Callable[..., str], page:
         extra = 1 if calls.count("acme") > 1 else 0  # 第二次更新時，看板上多了一則
         return [make_job("acme", f"Role-{n:02d}") for n in range(1, 26 + extra)]
 
-    base = start_app(fetcher=many_jobs)
+    base = start_app(fetcher=many_jobs, seed=[company("acme"), company("beta")])
     page.goto(f"{base}/jobs")
-    expect(page.get_by_text("還沒有從看板找過職缺。")).to_be_visible()
-    expect(page.get_by_role("button", name="更新職缺")).to_have_count(0)
+    expect(page.get_by_text("上次更新：")).to_have_count(0)
 
-    page.get_by_label("看板清單").fill("greenhouse:acme\ngreenhouse:beta")
     page.get_by_role("button", name="找職缺").click()
-    expect(page.get_by_text("這次從看板讀到 26 則")).to_be_visible()
+    expect(page.get_by_text("這次從公司名單讀到 26 則")).to_be_visible()
     expect(page.get_by_text("符合條件 26 則，第 1／2 頁")).to_be_visible()
     expect(page.get_by_text("上次更新：")).to_be_visible()
     assert page.locator("tbody tr").count() == 20
@@ -457,9 +461,43 @@ def test_filter_page_and_refresh_saved_jobs(start_app: Callable[..., str], page:
     page.get_by_role("link", name="清除條件").first.click()
     expect(page.get_by_text("符合條件 26 則，第 1／2 頁")).to_be_visible()
     page.get_by_role("button", name="更新職缺").click()
-    expect(page.get_by_text("這次從看板讀到 27 則")).to_be_visible()
+    expect(page.get_by_text("這次從公司名單讀到 27 則")).to_be_visible()
     expect(page.get_by_text("符合條件 27 則，第 1／2 頁")).to_be_visible()
-    assert calls == ["acme", "beta", "acme", "beta"]
+    assert sorted(calls) == ["acme", "acme", "beta", "beta"]
+
+
+def test_disable_a_company_then_refresh_from_home_skips_it(
+    start_app: Callable[..., str], page: Page
+) -> None:
+    calls: list[str] = []
+
+    def recording(source: str, board: str) -> list[Job]:
+        calls.append(board)
+        return fake_fetcher(source, board)
+
+    base = start_app(fetcher=recording, seed=[company("acme"), company("beta")])
+    page.goto(base)
+    expect(page.locator("#stale")).to_be_visible()
+
+    page.get_by_role("link", name="管理公司名單").click()
+    expect(page.locator("table.companies tbody tr")).to_have_count(2)
+    search = page.locator("input[name=q]").first
+    search.fill("BETA")
+    search.press("Enter")
+    expect(page.locator("table.companies tbody tr")).to_have_count(1)
+    table = page.locator("table.companies")
+    table.get_by_role("button", name="停用", exact=True).click()
+    expect(table.get_by_role("button", name="啟用", exact=True)).to_be_visible()
+
+    page.goto(base)
+    expect(page.get_by_text("公司名單：啟用 1 家／共 2 家")).to_be_visible()
+    page.get_by_role("button", name="更新職缺").click()
+    expect(page.get_by_text("上次更新：")).to_be_visible()
+    expect(page.locator("#stale")).to_have_count(0)
+    assert calls == ["acme"]
+
+    page.goto(base)
+    expect(page.locator("#stale")).to_have_count(0)
 
 
 def test_import_pdf_fills_editor_and_saves_resume(
@@ -510,7 +548,7 @@ def test_import_pdf_shows_extracted_profile_and_lets_you_edit_it(
 
 
 def run_fetcher(source: str, board: str) -> list[Job]:
-    """只有 baseten 這個看板有職缺：兩則符合履歷技能的、一則職稱帶 engineer 但不相干的。"""
+    """只有 baseten 這家公司有職缺：兩則符合履歷技能的、一則職稱帶 engineer 但不相干的。"""
     if board != "baseten":
         return []
     fits = "We build things with React and Python."
@@ -526,7 +564,7 @@ def run_fetcher(source: str, board: str) -> list[Job]:
 def test_find_matching_jobs_then_review_the_first_proposal(
     start_app: Callable[..., str], tmp_path: Path, page: Page
 ) -> None:
-    base = start_app(fetcher=run_fetcher)
+    base = start_app(fetcher=run_fetcher, seed=[company("baseten")])
     sample = render_sample_pdf(tmp_path / "sample.pdf")
     page.goto(f"{base}/resume")
     page.locator("input[type=file]").set_input_files(str(sample))
@@ -679,10 +717,9 @@ def test_slow_forms_show_busy_state(start_app: Callable[..., str], page: Page) -
         )
 
     page.goto(f"{base}/jobs")
-    page.get_by_label("看板清單").fill("greenhouse:acme")
     watch_busy()
     page.get_by_role("button", name="找職缺").click(no_wait_after=True)
-    expect(page.get_by_text("這次從看板讀到 2 則")).to_be_visible()
+    expect(page.get_by_text("這次從公司名單讀到 2 則")).to_be_visible()
     assert seen and "處理中" in seen[0]
 
     save_resume(page, base)

@@ -1,4 +1,4 @@
-"""跑一輪：抓看板職缺、粗篩、模型打分，對通過而且分數最高的幾則產生修改提案。
+"""跑一輪：從公司表抓職缺、粗篩、模型打分，對通過而且分數最高的幾則產生修改提案。
 
 只產生待審查的提案，不接受任何修改、不產生 PDF、不填表。
 """
@@ -7,20 +7,17 @@ import uuid
 from collections.abc import Callable
 from typing import Any
 
-import httpx
-
-from jobapply import jobs, match, tailor
-from jobapply.boards import parse_boards
+from jobapply import companies, jobs, match, tailor
+from jobapply.companies import Fetcher
 from jobapply.llm import LLM, LLMError
-from jobapply.models import Application, Job, RunState
+from jobapply.models import Application, RunState
 from jobapply.store import Store
 
 MAX_TAILOR = 5
 LAST_RUN = "last_run"
 NEED_RESUME = "請先上傳並儲存公版履歷"
+NO_COMPANIES = "沒有啟用的公司"
 NO_CANDIDATES = "沒有符合條件的職缺"
-
-Fetcher = Callable[[str, str], list[Job]]
 
 
 def load_state(store: Store) -> RunState:
@@ -30,16 +27,6 @@ def load_state(store: Store) -> RunState:
 
 def save_state(store: Store, state: RunState) -> None:
     store.set_meta(LAST_RUN, state.model_dump_json())
-
-
-def _fetch_all(boards: str, fetcher: Fetcher, failures: list[str]) -> list[Job]:
-    found: list[Job] = []
-    for source, board in parse_boards(boards):
-        try:
-            found.extend(fetcher(source, board))
-        except (jobs.JobSourceError, ValueError, httpx.HTTPError) as exc:
-            failures.append(f"{source}:{board}：{exc or type(exc).__name__}")
-    return found
 
 
 def run_once(
@@ -70,8 +57,13 @@ def run_once(
     if resume is None or outline is None:
         return fail(NEED_RESUME)
 
-    update(stage="正在抓看板職缺")
-    found = _fetch_all(settings["boards"], fetcher, failures)
+    enabled = store.list_companies(enabled_only=True)
+    if not enabled:
+        return fail(NO_COMPANIES)
+
+    update(stage=f"正在抓職缺（共 {len(enabled)} 家公司）")
+    found, fetch_failures = companies.fetch_all(store, fetcher, now)
+    failures.extend(fetch_failures)
     conditions = {
         "california": settings["california"],
         "include_remote": settings["remote"],

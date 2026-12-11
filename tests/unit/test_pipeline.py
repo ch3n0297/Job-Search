@@ -8,7 +8,7 @@ from jobapply import pipeline
 from jobapply.jobs import JobSourceError
 from jobapply.llm import FakeLLM, LLMError, demo_llm
 from jobapply.match import Rating, RatingBatch
-from jobapply.models import Application, Job, MatchScore, ResumeOutline, RunState
+from jobapply.models import Application, Company, Job, MatchScore, ResumeOutline, RunState
 from jobapply.pipeline import MAX_TAILOR, run_once
 from jobapply.store import Store
 from jobapply.tailor import Proposal
@@ -25,7 +25,7 @@ jane@example.com
 - Maintained internal services with Python.
 - Wrote documentation for new hires.
 """
-SETTINGS = {"boards": "greenhouse:acme", "california": True, "remote": True, "sponsorship": False}
+SETTINGS = {"california": True, "remote": True, "sponsorship": False}
 NOW = "2026-12-09T10:00:00"
 
 
@@ -44,6 +44,7 @@ def make_job(job_id: str, title: str = "", **overrides: object) -> Job:
 @pytest.fixture
 def store(tmp_path: Path) -> Iterator[Store]:
     s = Store(tmp_path / "db.sqlite")
+    s.save_company(Company(source="greenhouse", board="acme", name="Acme Robotics"))
     s.save_resume(RESUME)
     s.save_outline(ResumeOutline(skills=["python"], target_roles=["engineer"]))
     yield s
@@ -196,22 +197,19 @@ def test_title_keyword_is_never_used(store: Store) -> None:
     assert [m.job_id for m in store.list_matches()] == ["lead"]
 
 
-def test_one_failing_board_is_recorded_and_the_rest_are_read(store: Store) -> None:
+def test_one_failing_company_is_recorded_and_the_rest_are_read(store: Store) -> None:
+    store.save_company(Company(source="greenhouse", board="broken", name="Broken Co"))
+
     def flaky(source: str, board: str) -> list[Job]:
         if board == "broken":
             raise JobSourceError("greenhouse:broken 回應 HTTP 500")
         return [make_job("ok")]
 
-    state, _ = go(
-        store,
-        flaky,
-        screener_giving({"ok": PASSING[0]}),
-        settings=SETTINGS | {"boards": "greenhouse:broken\ngreenhouse:acme"},
-    )
+    state, _ = go(store, flaky, screener_giving({"ok": PASSING[0]}))
 
     assert state.status == "done"
     assert len(state.failures) == 1
-    assert "greenhouse:broken" in state.failures[0]
+    assert "Broken Co（greenhouse:broken）" in state.failures[0]
     assert state.fetched == 1
 
 
@@ -312,7 +310,7 @@ def test_fails_without_resume_or_outline(tmp_path: Path, missing: str) -> None:
     assert fetched == []
 
 
-def test_fails_when_nothing_matches_and_says_why_boards_failed(store: Store) -> None:
+def test_fails_when_nothing_matches_and_says_why_companies_failed(store: Store) -> None:
     def broken(source: str, board: str) -> list[Job]:
         raise JobSourceError("greenhouse:acme 回應 HTTP 500")
 
@@ -341,6 +339,45 @@ def test_no_passing_job_is_still_a_finished_round(store: Store) -> None:
     state, _ = go(store, fetching(make_job("j0")), screener_giving({"j0": (0, 0, 0)}))
 
     assert (state.status, state.passed, state.tailored) == ("done", 0, [])
+    assert store.list_applications() == []
+
+
+def test_round_reads_the_enabled_companies_and_reports_how_many(store: Store) -> None:
+    store.save_company(Company(source="greenhouse", board="acme", name="Acme Robotics"))
+    store.save_company(Company(source="lever", board="beta", name="Beta Labs"))
+    store.save_company(Company(source="ashby", board="off", name="Off Inc", enabled=False))
+    asked: list[tuple[str, str]] = []
+
+    def fetcher(source: str, board: str) -> list[Job]:
+        asked.append((source, board))
+        return [make_job(f"{board}-1")]
+
+    state, seen = go(
+        store,
+        fetcher,
+        screener_giving({"acme-1": PASSING[0], "beta-1": PASSING[1]}),
+    )
+
+    assert state.status == "done"
+    assert sorted(asked) == [("greenhouse", "acme"), ("lever", "beta")]
+    assert state.fetched == 2
+    assert any(s.stage == "正在抓職缺（共 2 家公司）" for s in seen)
+    assert store.list_companies()[0].fetched_at == NOW
+
+
+def test_round_without_enabled_companies_fails_and_never_calls_the_models(
+    store: Store,
+) -> None:
+    store.set_company_enabled("greenhouse", "acme", False)
+    store.upsert_jobs([make_job("j0")])  # 以前存下的職缺：只要往下跑，模型就會被呼叫
+    screener, writer = screener_giving({"j0": PASSING[0]}), demo_llm()
+
+    state, _ = go(store, fetching(make_job("j0")), screener, writer=writer)
+
+    assert state.status == "failed"
+    assert state.error == "沒有啟用的公司"
+    assert screener.calls == []
+    assert writer.calls == []
     assert store.list_applications() == []
 
 

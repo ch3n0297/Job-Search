@@ -1,6 +1,5 @@
 .env*
-.jocow/runs/
-.jocow/state/
+.jocow/
 resume/
 data/
 applications/

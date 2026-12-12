@@ -1,4 +1,6 @@
 import hashlib
+import itertools
+import time
 from pathlib import Path
 
 import httpx
@@ -12,7 +14,11 @@ from jobapply.jobs import (
     filter_jobs,
     from_text,
     is_california,
+    is_experienced,
     is_us_remote,
+    job_level,
+    min_years,
+    region,
 )
 from jobapply.models import Job
 
@@ -449,3 +455,244 @@ def test_filter_jobs() -> None:
     assert ids(filter_jobs(jobs, california=False)) == ["ca", "ny", "rem", "de", "nosp"]
     assert ids(filter_jobs(jobs, need_sponsorship=True)) == ["ca", "rem"]
     assert ids(filter_jobs(jobs, keyword="BACKEND")) == ["ca"]
+
+
+# --- job_level / min_years / region / is_experienced ---
+
+OC_CITIES = [
+    "Irvine", "Costa Mesa", "Newport Beach", "Santa Ana", "Anaheim", "Tustin", "Lake Forest",
+    "Aliso Viejo", "Huntington Beach", "Fullerton", "Mission Viejo", "Laguna Beach",
+    "Laguna Hills", "Laguna Niguel", "Brea", "Cypress", "Foothill Ranch", "Orange County",
+    "Garden Grove", "Buena Park", "Fountain Valley", "San Clemente", "Rancho Santa Margarita",
+]  # fmt: skip
+LA_CITIES = [
+    "Los Angeles", "Long Beach", "Santa Monica", "Culver City", "El Segundo", "Pasadena",
+    "Burbank", "Glendale", "Torrance", "Playa Vista", "Venice", "Hawthorne", "Redondo Beach",
+    "Manhattan Beach", "Inglewood", "Irwindale", "Carson", "Downey", "Cerritos",
+    "West Hollywood", "Beverly Hills", "Woodland Hills", "Chatsworth", "Van Nuys",
+]  # fmt: skip
+
+
+@pytest.mark.parametrize(
+    ("title", "expected"),
+    [
+        ("Software Engineer Intern", "intern"),
+        ("Summer Internship - Data", "intern"),
+        ("Co-op, Mechanical", "intern"),
+        ("Coop Engineer", "intern"),
+        ("software engineer INTERN", "intern"),
+        ("Internal Tools Engineer", "unmarked"),
+        ("International Sales Associate", "entry"),
+        ("Software Engineer II, New Grad", "entry"),
+        ("Senior Manager, University Graduate Program", "entry"),
+        ("New Graduate Engineer", "entry"),
+        ("College Grad Analyst", "entry"),
+        ("Early Career Developer", "entry"),
+        ("Entry Level Analyst", "entry"),
+        ("Entry-Level Analyst", "entry"),
+        ("Campus Recruiter", "entry"),
+        ("Rotational Program Analyst", "entry"),
+        ("Senior Software Engineer", "senior"),
+        ("Sr. Analyst", "senior"),
+        ("Staff Engineer", "senior"),
+        ("Staff Software Engineer", "senior"),
+        ("Principal Designer", "senior"),
+        ("Tech Lead", "senior"),
+        ("Engineering Manager", "senior"),
+        ("Director of Data", "senior"),
+        ("Head of Growth", "senior"),
+        ("VP Engineering", "senior"),
+        ("Vice President, Sales", "senior"),
+        ("Cloud Architect", "senior"),
+        ("Distinguished Engineer", "senior"),
+        ("Research Fellow", "senior"),
+        ("Chief of Staff", "senior"),
+        ("Software Engineer III", "senior"),
+        ("Software Engineer II", "senior"),
+        ("Software Engineer IV", "senior"),
+        ("Software Engineer V", "senior"),
+        ("Data Scientist 2", "senior"),
+        ("Data Scientist 9", "senior"),
+        ("Staff Accountant", "unmarked"),
+        ("Leadership Development Associate", "entry"),
+        ("Software Engineer, Managed Services", "unmarked"),
+        ("Junior Developer", "entry"),
+        ("Jr. Developer", "entry"),
+        ("Associate Product Manager", "senior"),
+        ("Graduate Software Engineer", "entry"),
+        ("Apprentice Electrician", "entry"),
+        ("Software Engineer I", "entry"),
+        ("Software Engineer 1", "entry"),
+        ("Software Engineer", "unmarked"),
+        ("Data Analyst", "unmarked"),
+        ("", "unmarked"),
+    ],
+)
+def test_job_level(title: str, expected: str) -> None:
+    assert job_level(job(title=title)) == expected
+
+
+@pytest.mark.parametrize(
+    ("description", "expected"),
+    [
+        ("3+ years of experience", 3),
+        ("2-4 years experience", 2),
+        ("at least 5 years of relevant experience", 5),
+        ("1 year of experience", 1),
+        ("3 yrs experience", 3),
+        ("minimum of 2 years' experience", 2),
+        ("5 years of experience in Go, or 2 years experience with Python", 2),
+        ("Requires 20 years of experience", 20),
+        ("401k matching", None),
+        ("over 20 years in business", None),
+        ("over 15 years in business", None),
+        ("must be 18 years of age", None),
+        ("within 4 years of graduation", None),
+        ("25 years of experience", None),
+        ("no numbers here", None),
+        ("", None),
+    ],
+)
+def test_min_years(description: str, expected: int | None) -> None:
+    assert min_years(job(description=description)) == expected
+
+
+@pytest.mark.parametrize(
+    ("location", "remote", "expected"),
+    [
+        ("Irvine, CA; Austin, TX", False, "oc"),
+        ("Los Angeles, CA or Irvine, CA", False, "oc"),
+        ("Irvine, CA | Los Angeles, CA", False, "oc"),
+        ("San Francisco, CA", False, "ca"),
+        ("San Francisco, CA | Los Angeles, CA", False, "la"),
+        ("Remote - US", False, "remote"),
+        ("New York", True, "remote"),
+        ("Remote, Irvine, CA", False, "oc"),
+        ("San Francisco, CA", True, "ca"),
+        ("Austin, TX", False, "other"),
+        ("Berlin, Germany", True, "other"),
+        ("Remote - Germany", False, "other"),
+        ("", False, "other"),
+        ("Orange, CA", False, "oc"),
+        ("Orange, NJ", False, "other"),
+        ("Glendale, CA", False, "la"),
+        ("Glendale, AZ", False, "other"),
+        ("Pasadena, TX", False, "other"),
+        ("Venice, Italy", False, "other"),
+        ("Burbank, IL", False, "other"),
+    ],
+)
+def test_region(location: str, remote: bool, expected: str) -> None:
+    assert region(job(location, remote)) == expected
+
+
+@pytest.mark.parametrize(
+    ("title", "description", "expected"),
+    [
+        ("Senior Software Engineer", "", True),
+        ("Senior Software Engineer", "1 year of experience", True),
+        ("Software Engineer", "3+ years of experience", True),
+        ("Software Engineer", "2 years of experience", False),
+        ("Software Engineer", "", False),
+        ("Software Engineer, New Grad", "5 years of experience", False),
+        ("Junior Developer", "5 years of experience", False),
+        ("Software Engineer Intern", "5 years of experience", False),
+    ],
+)
+def test_is_experienced(title: str, description: str, expected: bool) -> None:
+    assert is_experienced(job(title=title, description=description)) is expected
+
+
+# 不變式 1：任意字串都不丟例外、回傳值在集合內
+
+NASTY = [
+    "",
+    "   \t ",
+    "x" * 100_000,
+    "line1\nline2\r\n\x00\x07\x1b[0m",
+    "日本語のエンジニア 工程師 Ингeнер مهندس",
+    r"(.*+?[]{}^$|\)\1 [a-z&&[^b]] (?<=x)",
+    "Senior " * 5000,
+    "Irvine, CA; " * 5000,
+]
+
+
+def test_classifiers_total_and_in_range() -> None:
+    for title, location, description, remote in itertools.product(
+        NASTY, NASTY, NASTY, [False, True]
+    ):
+        j = job(location, remote, title=title, description=description)
+        assert job_level(j) in {"intern", "entry", "senior", "unmarked"}
+        years = min_years(j)
+        assert years is None or (isinstance(years, int) and 0 <= years <= 20)
+        assert region(j) in {"oc", "la", "ca", "remote", "other"}
+        assert isinstance(is_experienced(j), bool)
+
+
+# 不變式 2：is_experienced 與 job_level 的關係
+
+
+def test_is_experienced_never_for_intern_or_entry() -> None:
+    titles = [
+        "Software Engineer Intern",
+        "Software Engineer, New Grad",
+        "Junior Developer",
+        "Software Engineer I",
+        "Senior Software Engineer",
+        "Software Engineer",
+        "",
+    ]
+    for title, description in itertools.product(
+        titles, ["", "1 year of experience", "9 years of experience"]
+    ):
+        j = job(title=title, description=description)
+        if is_experienced(j):
+            assert job_level(j) in {"senior", "unmarked"}
+        if job_level(j) in {"intern", "entry"}:
+            assert is_experienced(j) is False
+
+
+# 不變式 3：oc、la、ca 一定在加州，城市清單不能認到加州以外
+
+
+@pytest.mark.parametrize("city", OC_CITIES)
+def test_region_oc_cities_with_state(city: str) -> None:
+    for suffix in [", CA", ", California"]:
+        j = job(city + suffix)
+        assert region(j) == "oc"
+        assert is_california(j)
+    assert region(job(city + ", TX")) not in {"oc", "la"}
+
+
+@pytest.mark.parametrize("city", LA_CITIES)
+def test_region_la_cities_with_state(city: str) -> None:
+    for suffix in [", CA", ", California"]:
+        j = job(city + suffix)
+        assert region(j) == "la"
+        assert is_california(j)
+    assert region(job(city + ", TX")) not in {"oc", "la"}
+
+
+@pytest.mark.parametrize(
+    ("city", "zone"),
+    [(c, "oc") for c in OC_CITIES if c != "Orange County"] + [(c, "la") for c in LA_CITIES],
+)
+def test_region_city_without_state(city: str, zone: str) -> None:
+    assert region(job(city)) == zone
+
+
+def test_region_ca_implies_is_california() -> None:
+    for location in ["San Francisco, CA", "Oakland", "California", "Irvine", "Austin, TX", ""]:
+        j = job(location)
+        if region(j) in {"oc", "la", "ca"}:
+            assert is_california(j)
+
+
+# 不變式 4：效能
+
+
+@pytest.mark.parametrize("description", ["9 " * 50_000, "years " * 20_000, "1 year " * 14_000])
+def test_min_years_is_fast_on_long_text(description: str) -> None:
+    start = time.perf_counter()
+    min_years(job(description=description))
+    assert time.perf_counter() - start < 1.0

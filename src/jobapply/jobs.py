@@ -4,6 +4,7 @@ import hashlib
 import html
 import re
 from collections.abc import Callable
+from functools import lru_cache
 from html.parser import HTMLParser
 from typing import Any, Literal
 
@@ -64,6 +65,60 @@ _YES_SPONSOR = (
     "sponsorship is available",
     "offer visa sponsorship",
     "provide visa sponsorship",
+)
+
+_LEVEL_INTERN = re.compile(r"\b(?:intern|internship|co-op|coop)\b", re.I)
+_LEVEL_ENTRY = re.compile(
+    r"\b(?:new\s+grad(?:uate)?|university\s+grad(?:uate)?|college\s+grad(?:uate)?"
+    r"|early\s+career|entry[\s-]level|campus|rotational)\b",
+    re.I,
+)
+_LEVEL_SENIOR = re.compile(
+    r"\b(?:senior|sr|principal|lead|manager|director|head\s+of|vp|vice\s+president"
+    r"|architect|distinguished|fellow|chief)\b"
+    r"|\bstaff\s+(?:\w+\s+){0,2}?(?:engineer|scientist|developer|designer|researcher)\b"
+    r"|\b(?:ii|iii|iv|v|[2-9])\W*$",
+    re.I,
+)
+_LEVEL_ENTRY_WEAK = re.compile(
+    r"\b(?:junior|jr|associate|graduate|apprentice)\b|\b[i1]\W*$",
+    re.I,
+)
+
+_MAX_YEARS = 20
+_EXPERIENCED_YEARS = 3
+_YEARS = re.compile(
+    r"(?<![\d,.])(\d{1,3})(?:\s*[-–]\s*\d{1,3})?\s*\+?\s*(?:years?|yrs?)\b"
+    r"[^.\n]{0,40}?\bexperience",
+    re.I,
+)
+
+_OC_NAMES = (
+    "Irvine|Costa Mesa|Newport Beach|Santa Ana|Anaheim|Tustin|Lake Forest|Aliso Viejo"
+    "|Huntington Beach|Fullerton|Mission Viejo|Laguna (?:Beach|Hills|Niguel)|Brea|Cypress"
+    "|Foothill Ranch|Orange County|Garden Grove|Buena Park|Fountain Valley|San Clemente"
+    "|Rancho Santa Margarita"
+)
+_LA_NAMES = (
+    "Los Angeles|Long Beach|Santa Monica|Culver City|El Segundo|Pasadena|Burbank|Glendale"
+    "|Torrance|Playa Vista|Venice|Hawthorne|Redondo Beach|Manhattan Beach|Inglewood|Irwindale"
+    "|Carson|Downey|Cerritos|West Hollywood|Beverly Hills|Woodland Hills|Chatsworth|Van Nuys"
+)
+_OC_CITIES = re.compile(
+    rf"\b(?:{_OC_NAMES.replace(' ', '[ ]+')}|Orange(?=\s*,\s*(?:CA|California)\b))\b", re.I
+)
+_LA_CITIES = re.compile(rf"\b(?:{_LA_NAMES.replace(' ', '[ ]+')})\b", re.I)
+_US_STATES = (
+    "Alabama|Alaska|Arizona|Arkansas|Colorado|Connecticut|Delaware|Florida|Georgia|Hawaii"
+    "|Idaho|Illinois|Indiana|Iowa|Kansas|Kentucky|Louisiana|Maine|Maryland|Massachusetts"
+    "|Michigan|Minnesota|Mississippi|Missouri|Montana|Nebraska|Nevada|New Hampshire"
+    "|New Jersey|New Mexico|New York|North Carolina|North Dakota|Ohio|Oklahoma|Oregon"
+    "|Pennsylvania|Rhode Island|South Carolina|South Dakota|Tennessee|Texas|Utah|Vermont"
+    "|Virginia|Washington|West Virginia|Wisconsin|Wyoming"
+)
+# 城市名後面接的是加州以外的州（縮寫要大寫）或國家，這個城市就不在加州
+_OTHER_STATE = re.compile(
+    rf"\s*,\s*(?:(?-i:(?!CA\b)[A-Z]{{2}}\b)|{_US_STATES}|{_FOREIGN.pattern})", re.I
 )
 
 
@@ -131,6 +186,55 @@ def is_us_remote(job: Job) -> bool:
     if _US_MARKERS.search(job.location):
         return True
     return _FOREIGN.search(job.location) is None
+
+
+def job_level(job: Job) -> Literal["intern", "entry", "senior", "unmarked"]:
+    title = job.title
+    if _LEVEL_INTERN.search(title):
+        return "intern"
+    if _LEVEL_ENTRY.search(title):
+        return "entry"
+    if _LEVEL_SENIOR.search(title):
+        return "senior"
+    if _LEVEL_ENTRY_WEAK.search(title):
+        return "entry"
+    return "unmarked"
+
+
+def min_years(job: Job) -> int | None:
+    found = [int(m.group(1)) for m in _YEARS.finditer(job.description)]
+    return min((n for n in found if n <= _MAX_YEARS), default=None)
+
+
+def _city_in(pattern: re.Pattern[str], location: str) -> bool:
+    """有沒有一個城市名，後面沒有明確接著加州以外的州或國家。"""
+    return any(not _OTHER_STATE.match(location, m.end()) for m in pattern.finditer(location))
+
+
+@lru_cache(maxsize=256)
+def _zone(location: str) -> Literal["oc", "la", ""]:
+    if _city_in(_OC_CITIES, location):
+        return "oc"
+    if _city_in(_LA_CITIES, location):
+        return "la"
+    return ""
+
+
+def region(job: Job) -> Literal["oc", "la", "ca", "remote", "other"]:
+    zone = _zone(job.location)
+    if zone:
+        return zone
+    if is_california(job):
+        return "ca"
+    return "remote" if is_us_remote(job) else "other"
+
+
+def is_experienced(job: Job) -> bool:
+    level = job_level(job)
+    if level == "senior":
+        return True
+    years = min_years(job)
+    return level == "unmarked" and years is not None and years >= _EXPERIENCED_YEARS
 
 
 def filter_jobs(

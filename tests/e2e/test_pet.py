@@ -320,6 +320,36 @@ def test_clicking_it_says_something_inside_the_window(site: Site, page: Page, wi
     assert box["top"] >= 0 and box["bottom"] <= box["height"], f"上下超出視窗 {box}"
 
 
+def test_bubble_does_not_take_clicks(site: Site, page: Page) -> None:
+    open_page(page, site.base, 1440)
+    page.evaluate("() => window.Pet.say('測試', 5000)")
+    bubble = page.locator("#pet .pet-bubble")
+    expect(bubble).to_be_visible()
+    hit = page.evaluate(
+        """() => {
+            const bubble = document.querySelector('#pet .pet-bubble');
+            const r = bubble.getBoundingClientRect();
+            return document.elementsFromPoint(r.left + r.width / 2, r.top + r.height / 2)
+                .some((n) => n === bubble || bubble.contains(n));
+        }"""
+    )
+    assert not hit, "泡泡接收點擊，會擋住底下的按鈕"
+
+
+def test_pet_body_still_takes_clicks(site: Site, page: Page) -> None:
+    open_page(page, site.base, 1440)
+    page.wait_for_timeout(500)
+    ok = page.evaluate(
+        """() => {
+            const button = document.querySelector('#pet button');
+            const r = button.getBoundingClientRect();
+            const top = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+            return top === button || button.contains(top);
+        }"""
+    )
+    assert ok, "小夥伴本體點不到"
+
+
 def test_reduced_motion_keeps_it_on_the_header_perch(site: Site, browser: Browser) -> None:
     context = browser.new_context(reduced_motion="reduce", viewport={"width": 1440, "height": 600})
     context.add_init_script(SEEN_GUIDE)

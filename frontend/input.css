@@ -176,7 +176,7 @@ iframe.preview {
 @media (max-width: 699px) { #pet { display: none; } }
 #pet .pet-bubble {
   position: absolute; bottom: calc(100% + 30px); left: 0; width: max-content; max-width: 14rem;
-  pointer-events: auto; padding: .4rem .75rem; border-radius: var(--radius-box, .75rem);
+  pointer-events: none; padding: .4rem .75rem; border-radius: var(--radius-box, .75rem);
   background: var(--color-base-100); color: var(--color-base-content);
   border: 1px solid var(--color-base-300); box-shadow: 0 2px 8px rgb(0 0 0 / .18); font-size: .875rem; line-height: 1.4;
 }

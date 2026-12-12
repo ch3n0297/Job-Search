@@ -1,4 +1,5 @@
 import contextlib
+import itertools
 import json
 import re
 from collections.abc import Callable, Iterator
@@ -14,6 +15,7 @@ from playwright.sync_api import Error as PlaywrightError
 from pypdf import PdfWriter
 
 from jobapply import fill as fill_mod
+from jobapply import jobs as job_rules
 from jobapply import pipeline, resume_import
 from jobapply.discover import Listing, to_job
 from jobapply.fill import FillAction, FillReport, Profile
@@ -986,6 +988,482 @@ def test_fill_needs_pdf(client: TestClient, store: Store, rec: Recorder) -> None
     assert "請先產生 PDF" in response.text
     assert rec.filled == []
     assert store.get_application(app_id).status == "tailored"
+
+
+# 清單頁的資歷與地區條件。title 當成唯一鍵：每則職缺的 id 都由它組成。
+LEVELS = ("", "all", "intern", "entry", "unmarked", "senior")
+REGIONS = ("", "oc", "la", "ca", "remote")
+REGION_RANK = ("oc", "la", "ca", "remote", "other")
+SENIOR = "Senior Software Engineer"
+
+
+def classified(
+    title: str,
+    location: str = "San Francisco, CA",
+    description: str = "",
+    company: str = "Acme",
+    remote: bool = False,
+) -> Job:
+    return Job(
+        id=f"cls:{title}",
+        source="manual",
+        company=company,
+        title=title,
+        location=location,
+        description=description,
+        remote=remote,
+    )
+
+
+def mixed_jobs() -> list[Job]:
+    return [
+        classified(SENIOR, "Irvine, CA"),
+        classified("Software Engineer", "San Francisco, CA"),
+        classified("New Grad Software Engineer", "Irvine, CA", company="Acme Robotics"),
+        classified("Software Intern", "Los Angeles, CA", company="Acme Robotics"),
+        classified("Data Analyst", "Austin, TX", "Requires 5 years of experience in SQL."),
+        classified("Staff Engineer", "Remote - US", company="Acme Robotics", remote=True),
+        classified("Support Specialist", "Remote - US", remote=True),
+        classified("Junior Developer", "Berlin, Germany"),
+    ]
+
+
+NOT_SENIOR = {
+    "Software Engineer",
+    "New Grad Software Engineer",
+    "Software Intern",
+    "Support Specialist",
+    "Junior Developer",
+}
+EVERYTHING = NOT_SENIOR | {SENIOR, "Data Analyst", "Staff Engineer"}
+
+
+def shown_titles(html: str) -> list[str]:
+    found = re.findall(r'<td class="wrap-anywhere font-medium">\s*<div>(.*?)</div>', html, re.S)
+    return [unescape(title) for title in found]
+
+
+def matched_count(html: str) -> int:
+    found = re.search(r"符合條件 (\d+) 則", html)
+    assert found, "找不到「符合條件 N 則」"
+    return int(found[1])
+
+
+def hidden_count(html: str) -> int:
+    """提示「另有 M 則資深職缺沒顯示」的 M；沒有提示就是 0。"""
+    found = re.search(r"另有 (\d+) 則資深職缺沒顯示", html)
+    return int(found[1]) if found else 0
+
+
+def show_all_href(html: str) -> dict[str, list[str]] | None:
+    found = re.search(r'<a [^>]*href="([^"]*)"[^>]*>顯示全部</a>', html)
+    if found is None:
+        return None
+    return parse_qs(urlparse(unescape(found[1])).query)
+
+
+def select_block(html: str, name: str) -> str:
+    found = re.search(rf'<select[^>]*name="{name}".*?</select>', html, re.S)
+    assert found, f"找不到下拉：{name}"
+    return found[0]
+
+
+def meets(job: Job, level: str, region: str, company: str, remote: str) -> bool:
+    if level == "":
+        level_ok = not job_rules.is_experienced(job)
+    else:
+        level_ok = level == "all" or job_rules.job_level(job) == level
+    return (
+        level_ok
+        and (not region or job_rules.region(job) == region)
+        and (not company or job.company == company)
+        and (not remote or job.remote)
+    )
+
+
+def in_region_order(store: Store, keep: Callable[[Job], bool]) -> list[str]:
+    """篩完、依 oc → la → ca → remote → other 排好；同一區照 store.list_jobs() 的先後。"""
+    kept = [job for job in store.list_jobs() if keep(job)]
+    return [job.title for rank in REGION_RANK for job in kept if job_rules.region(job) == rank]
+
+
+def spread_jobs(count: int) -> list[Job]:
+    places = ["Irvine, CA", "Los Angeles, CA", "San Francisco, CA", "Remote - US", "Berlin, DE"]
+    return [
+        classified(
+            f"{'Senior ' if n % 7 == 0 else ''}Role-{n:03d}",
+            places[n % 5],
+            remote=places[n % 5] == "Remote - US",
+        )
+        for n in range(1, count + 1)
+    ]
+
+
+def every_page_titles(client: TestClient, **params: str) -> list[str]:
+    first = client.get("/jobs", params=params).text
+    pages = int(re.search(r"第 1／(\d+) 頁", first)[1])
+    titles = shown_titles(first)
+    for number in range(2, pages + 1):
+        titles += shown_titles(client.get("/jobs", params=params | {"page": str(number)}).text)
+    return titles
+
+
+def test_default_list_hides_senior_titles_and_long_experience_but_total_stays(
+    client: TestClient, store: Store
+) -> None:
+    store.upsert_jobs(mixed_jobs())
+
+    page = client.get("/jobs").text
+
+    assert set(shown_titles(page)) == NOT_SENIOR
+    assert SENIOR not in page
+    assert "Staff Engineer" not in page
+    assert "Data Analyst" not in page
+    assert "已存的職缺（共 8 則）" in page
+    assert matched_count(page) == 5
+
+
+@pytest.mark.parametrize(
+    ("level", "expected"),
+    [
+        ("all", EVERYTHING),
+        ("intern", {"Software Intern"}),
+        ("entry", {"New Grad Software Engineer", "Junior Developer"}),
+        ("unmarked", {"Software Engineer", "Data Analyst", "Support Specialist"}),
+        ("senior", {SENIOR, "Staff Engineer"}),
+    ],
+)
+def test_level_picks_exactly_that_level_without_the_default_exclusion(
+    client: TestClient, store: Store, level: str, expected: set[str]
+) -> None:
+    store.upsert_jobs(mixed_jobs())
+
+    titles = shown_titles(client.get("/jobs", params={"level": level}).text)
+
+    assert set(titles) == expected
+    assert len(titles) == len(expected)
+
+
+@pytest.mark.parametrize(
+    ("region", "level", "expected"),
+    [
+        ("oc", "all", {SENIOR, "New Grad Software Engineer"}),
+        ("la", "all", {"Software Intern"}),
+        ("ca", "all", {"Software Engineer"}),
+        ("remote", "all", {"Staff Engineer", "Support Specialist"}),
+        ("oc", "", {"New Grad Software Engineer"}),
+        ("remote", "", {"Support Specialist"}),
+        ("remote", "senior", {"Staff Engineer"}),
+        ("la", "senior", set()),
+    ],
+)
+def test_region_filter_works_alone_and_with_level(
+    client: TestClient, store: Store, region: str, level: str, expected: set[str]
+) -> None:
+    store.upsert_jobs(mixed_jobs())
+
+    titles = shown_titles(client.get("/jobs", params={"region": region, "level": level}).text)
+
+    assert set(titles) == expected
+
+
+def test_remote_checkbox_and_region_remote_are_two_separate_conditions(
+    client: TestClient, store: Store
+) -> None:
+    store.upsert_jobs(mixed_jobs() + [classified("Remote Helper", "Remote - US")])
+
+    def shown(**params: str) -> set[str]:
+        return set(shown_titles(client.get("/jobs", params=params | {"level": "all"}).text))
+
+    assert shown(region="remote") == {"Staff Engineer", "Support Specialist", "Remote Helper"}
+    assert shown(region="remote", remote="1") == {"Staff Engineer", "Support Specialist"}
+    assert shown(region="oc", remote="1") == set()
+    assert shown(remote="1") == {"Staff Engineer", "Support Specialist"}
+
+
+BAD_VALUES = [
+    "xyz",
+    "x" * 5000,
+    "<script>alert(1)</script>",
+    "\x00",
+    "%00",
+    "Привет",
+]
+
+
+@pytest.mark.parametrize("name", ["level", "region"])
+@pytest.mark.parametrize("value", BAD_VALUES)
+def test_unrecognised_level_or_region_acts_like_empty_and_is_not_echoed(
+    client: TestClient, store: Store, name: str, value: str
+) -> None:
+    store.upsert_jobs(mixed_jobs())
+
+    page = client.get("/jobs", params={name: value})
+
+    assert page.status_code == 200
+    assert set(shown_titles(page.text)) == NOT_SENIOR
+    assert SENIOR not in page.text
+    assert matched_count(page.text) == 5
+    assert value not in page.text
+    assert value not in unescape(page.text)
+    assert value not in client.get("/jobs", params={name: value, "page": "2"}).text
+
+
+def test_empty_level_and_region_are_the_defaults(client: TestClient, store: Store) -> None:
+    store.upsert_jobs(mixed_jobs())
+
+    page = client.get("/jobs", params={"level": "", "region": ""})
+
+    assert page.status_code == 200
+    assert set(shown_titles(page.text)) == NOT_SENIOR
+
+
+def test_region_order_puts_orange_county_first_whatever_the_stored_order(
+    client: TestClient, store: Store
+) -> None:
+    store.upsert_jobs(mixed_jobs())
+
+    assert shown_titles(client.get("/jobs").text) == [
+        "New Grad Software Engineer",
+        "Software Intern",
+        "Software Engineer",
+        "Support Specialist",
+        "Junior Developer",
+    ]
+    assert shown_titles(client.get("/jobs", params={"level": "all", "region": "ca"}).text) == [
+        "Software Engineer"
+    ]
+
+
+@pytest.mark.parametrize("irvine_first", [True, False])
+def test_irvine_sorts_ahead_of_san_francisco_in_either_stored_order(
+    client: TestClient, store: Store, irvine_first: bool
+) -> None:
+    pair = [
+        classified("Irvine Engineer", "Irvine, CA"),
+        classified("Bay Engineer", "San Francisco, CA"),
+    ]
+    store.upsert_jobs(pair if irvine_first else pair[::-1])
+
+    assert shown_titles(client.get("/jobs").text) == ["Irvine Engineer", "Bay Engineer"]
+
+
+@pytest.mark.parametrize("alphabetical_first", [True, False])
+def test_sort_keeps_the_stored_order_inside_one_region(
+    client: TestClient, store: Store, alphabetical_first: bool
+) -> None:
+    pair = [
+        classified("Alpha Engineer", "Irvine, CA"),
+        classified("Zulu Engineer", "Irvine, CA"),
+    ]
+    store.upsert_jobs(pair if alphabetical_first else pair[::-1])
+    stored = [job.title for job in store.list_jobs()]
+
+    assert shown_titles(client.get("/jobs").text) == stored
+
+
+def test_every_condition_combination_shows_only_matching_jobs_in_region_order(
+    client: TestClient, store: Store
+) -> None:
+    store.upsert_jobs(mixed_jobs())
+    by_title = {job.title: job for job in mixed_jobs()}
+    combos = itertools.product(LEVELS, REGIONS, ("", "Acme", "Acme Robotics"), ("", "1"))
+
+    for level, region, company, remote in combos:
+        params = {"level": level, "region": region, "company": company, "remote": remote}
+        page = client.get("/jobs", params=params)
+        titles = shown_titles(page.text)
+        assert page.status_code == 200, params
+        for title in titles:
+            assert meets(by_title[title], level, region, company, remote), (params, title)
+        args = (level, region, company, remote)
+        expected = in_region_order(store, lambda job, a=args: meets(job, *a))
+        assert titles == expected, params
+        assert matched_count(page.text) == len(expected), params
+
+
+def test_level_all_without_other_conditions_loses_nothing(client: TestClient, store: Store) -> None:
+    store.upsert_jobs(
+        spread_jobs(45) + [classified("Berlin Role", "Berlin, Germany"), classified("No Place", "")]
+    )
+
+    page = client.get("/jobs", params={"level": "all"}).text
+
+    assert matched_count(page) == 47
+    assert "已存的職缺（共 47 則）" in page
+    assert len(every_page_titles(client, level="all")) == 47
+
+
+def test_default_count_plus_hidden_count_is_the_level_all_count(
+    client: TestClient, store: Store
+) -> None:
+    store.upsert_jobs(mixed_jobs() + spread_jobs(45))
+    cases = [
+        {},
+        {"company": "Acme"},
+        {"company": "Acme Robotics"},
+        {"region": "oc"},
+        {"region": "remote"},
+        {"remote": "1"},
+        {"q": "engineer"},
+        {"company": "Acme", "region": "oc", "q": "e"},
+    ]
+
+    for params in cases:
+        default = client.get("/jobs", params=params).text
+        everything = client.get("/jobs", params=params | {"level": "all"}).text
+        assert matched_count(default) + hidden_count(default) == matched_count(everything), params
+
+
+def test_hidden_count_only_counts_jobs_hidden_for_being_senior(
+    client: TestClient, store: Store
+) -> None:
+    store.upsert_jobs(mixed_jobs())
+
+    plain = client.get("/jobs").text
+    by_company = client.get("/jobs", params={"company": "Acme"}).text
+
+    assert "另有 3 則資深職缺沒顯示" in plain
+    assert "另有 2 則資深職缺沒顯示" in by_company
+    assert "另有 0 則" not in client.get("/jobs", params={"region": "la"}).text
+
+
+def test_hidden_note_is_absent_when_nothing_was_hidden_or_level_is_chosen(
+    client: TestClient, store: Store
+) -> None:
+    store.upsert_jobs(mixed_jobs())
+
+    for params in ({"level": "all"}, {"level": "senior"}, {"level": "entry"}, {"region": "la"}):
+        page = client.get("/jobs", params=params).text
+        assert "資深職缺沒顯示" not in page, params
+        assert show_all_href(page) is None, params
+    assert "資深職缺沒顯示" not in client.get("/jobs", params={"q": "zzz"}).text
+    assert "顯示全部" in client.get("/jobs").text
+
+
+def test_hidden_note_follows_the_matched_line_and_links_to_level_all(
+    client: TestClient, store: Store
+) -> None:
+    store.upsert_jobs(mixed_jobs() + spread_jobs(150))
+
+    page = client.get(
+        "/jobs", params={"q": "e", "company": "Acme", "region": "oc", "remote": "", "page": "2"}
+    ).text
+
+    assert re.search(r"符合條件 \d+ 則，第 \d+／\d+ 頁.*?另有 \d+ 則資深職缺沒顯示", page, re.S)
+    link = show_all_href(page)
+    assert link is not None
+    assert link["level"] == ["all"]
+    assert link["q"] == ["e"]
+    assert link["company"] == ["Acme"]
+    assert link["region"] == ["oc"]
+    assert "remote" not in link
+    assert link.get("page", ["1"]) == ["1"]
+
+
+def test_pager_links_carry_level_and_region(client: TestClient, store: Store) -> None:
+    store.upsert_jobs(spread_jobs(150))  # 每一區 30 則，其中 4 則資深
+
+    everything = client.get("/jobs", params={"level": "all", "page": "1"}).text
+    assert pager_href(everything, "下一頁") == {"level": ["all"], "page": ["2"]}
+    middle = client.get("/jobs", params={"level": "all", "page": "2"}).text
+    assert pager_href(middle, "上一頁") == {"level": ["all"], "page": ["1"]}
+    assert pager_href(middle, "下一頁") == {"level": ["all"], "page": ["3"]}
+    regional = client.get("/jobs", params={"region": "ca", "level": "all"}).text
+    assert pager_href(regional, "下一頁") == {"region": ["ca"], "level": ["all"], "page": ["2"]}
+    default_region = client.get("/jobs", params={"region": "ca"}).text
+    assert pager_href(default_region, "下一頁") == {"region": ["ca"], "page": ["2"]}
+    default = client.get("/jobs").text
+    assert pager_href(default, "下一頁") == {"page": ["2"]}
+    unmarked = client.get("/jobs", params={"level": "unmarked"}).text
+    assert pager_href(unmarked, "下一頁") == {"level": ["unmarked"], "page": ["2"]}
+
+
+@pytest.mark.parametrize(
+    "params",
+    [
+        {},
+        {"level": "all"},
+        {"level": "unmarked"},
+        {"region": "la"},
+        {"level": "all", "region": "ca"},
+    ],
+)
+def test_walking_every_page_gives_the_full_sorted_list_without_repeats(
+    client: TestClient, store: Store, params: dict[str, str]
+) -> None:
+    store.upsert_jobs(spread_jobs(70))
+    level, region = params.get("level", ""), params.get("region", "")
+
+    walked = every_page_titles(client, **params)
+
+    assert walked == in_region_order(store, lambda job: meets(job, level, region, "", ""))
+    assert len(walked) == len(set(walked))
+    assert len(walked) > 20 or region
+
+
+def test_filter_form_has_level_and_region_dropdowns(client: TestClient, store: Store) -> None:
+    store.upsert_jobs(mixed_jobs())
+
+    page = client.get("/jobs").text
+
+    level = select_block(page, "level")
+    assert re.findall(r'<option value="([^"]*)"', level) == [
+        "",
+        "all",
+        "intern",
+        "entry",
+        "unmarked",
+        "senior",
+    ]
+    for text in ("不含資深（預設）", "全部", "實習", "新鮮人", "沒標資歷", "資深"):
+        assert f">{text}<" in level
+    assert re.search(r'<option value=""[^>]*selected', level)
+    region = select_block(page, "region")
+    assert re.findall(r'<option value="([^"]*)"', region) == ["", "oc", "la", "ca", "remote"]
+    for text in ("全部地區", "橘郡（爾灣附近）", "洛杉磯一帶", "加州其他地方", "美國遠端"):
+        assert f">{text}<" in region
+    assert re.search(r'<option value=""[^>]*selected', region)
+
+
+def test_filter_form_selects_the_current_level_and_region(client: TestClient, store: Store) -> None:
+    store.upsert_jobs(mixed_jobs())
+
+    page = client.get("/jobs", params={"level": "senior", "region": "oc"}).text
+
+    assert re.search(r'<option value="senior"[^>]*selected', select_block(page, "level"))
+    assert not re.search(r'<option value=""[^>]*selected', select_block(page, "level"))
+    assert re.search(r'<option value="oc"[^>]*selected', select_block(page, "region"))
+    junk = client.get("/jobs", params={"level": "xyz", "region": "xyz"}).text
+    assert re.search(r'<option value=""[^>]*selected', select_block(junk, "level"))
+    assert re.search(r'<option value=""[^>]*selected', select_block(junk, "region"))
+
+
+def test_clear_conditions_goes_back_to_the_plain_jobs_page(
+    client: TestClient, store: Store
+) -> None:
+    store.upsert_jobs(mixed_jobs())
+
+    page = client.get("/jobs", params={"level": "all", "region": "oc"}).text
+
+    assert 'href="/jobs">清除條件</a>' in page
+
+
+def test_new_content_changes_the_level_on_the_next_request(
+    client: TestClient, store: Store
+) -> None:
+    bare = classified("Software Engineer", "Irvine, CA")
+    store.upsert_jobs([bare])
+    assert shown_titles(client.get("/jobs").text) == ["Software Engineer"]
+
+    store.upsert_jobs(
+        [bare.model_copy(update={"description": "You have 5 years of experience in Python."})]
+    )
+
+    assert len(store.list_jobs()) == 1
+    assert shown_titles(client.get("/jobs").text) == []
+    assert shown_titles(client.get("/jobs", params={"level": "all"}).text) == ["Software Engineer"]
+    assert hidden_count(client.get("/jobs").text) == 1
 
 
 def test_render_needs_resume(client: TestClient, store: Store) -> None:

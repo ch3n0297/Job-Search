@@ -62,7 +62,10 @@ LONG_ERROR_TEXT = (
 LONG_ERROR_URL = (
     "https://boards-api.example.com/v1/boards/" + "a-very-long-board-name-" * 8 + "jobs"
 )
-LONG_TITLES = ["Senior Backend Platform Engineer Lead", "Staff Distributed Systems Engineer Pro"]
+LONG_TITLES = [
+    "Backend Platform Reliability Engineer Group",
+    "Distributed Systems Software Engineer Pro",
+]
 
 OVERFLOW_JS = """() => ({
     scroll: document.documentElement.scrollWidth,

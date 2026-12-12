@@ -3,6 +3,7 @@
 路由一律是一般的 def，讓 FastAPI 放到執行緒池跑；同步的 Playwright 不能在事件迴圈裡執行。
 """
 
+import hashlib
 import json
 import re
 import threading
@@ -38,6 +39,9 @@ from jobapply.web.worddiff import word_diff
 _HERE = Path(__file__).parent
 _PAGE_SIZE = 20
 _SPONSORSHIPS = ("yes", "no", "unknown")
+_LEVELS = ("all", "intern", "entry", "unmarked", "senior")
+_REGIONS = ("oc", "la", "ca", "remote")
+_REGION_RANK = {"oc": 0, "la": 1, "ca": 2, "remote": 3, "other": 4}
 _FETCH_KEYS = ("california", "remote", "sponsorship", "keyword")
 _RUN_KEYS = ("california", "remote", "sponsorship")
 _FETCH_DEFAULTS: dict[str, Any] = {
@@ -272,19 +276,56 @@ def fill_checks(
     return _sequence([profile_check, opened, resume, released, submitted])
 
 
+_classes: dict[tuple[str, str, bool, bytes], tuple[str, str, bool]] = {}
+_CLASS_LIMIT = 200_000
+
+
+def _classify(job: Job) -> tuple[str, str, bool]:
+    """(資歷, 地區, 是否資深)。結果只跟職稱、地點、remote、內文有關，鍵含內文的雜湊。"""
+    digest = hashlib.blake2b(job.description.encode(), digest_size=16).digest()
+    key = (job.title, job.location, job.remote, digest)
+    found = _classes.get(key)
+    if found is None:
+        if len(_classes) >= _CLASS_LIMIT:
+            _classes.clear()
+        found = (jobs.job_level(job), jobs.region(job), jobs.is_experienced(job))
+        _classes[key] = found
+    return found
+
+
+def _level_ok(level: str, kind: tuple[str, str, bool]) -> bool:
+    if level == "all":
+        return True
+    return kind[0] == level if level else not kind[2]
+
+
 def _filter_jobs(
-    jobs: list[Job], q: str, company: str, sponsorship: str, remote: bool
+    jobs: list[Job],
+    q: str,
+    company: str,
+    sponsorship: str,
+    remote: bool,
+    level: str = "",
+    region: str = "",
 ) -> list[Job]:
-    """關鍵字不分大小寫，比對公司、職稱、地點任一；其餘條件空字串或 False 就是沒填。"""
+    """關鍵字不分大小寫，比對公司、職稱、地點任一；其餘條件空字串或 False 就是沒填。
+
+    level 空字串是不含資深，all 才是全部；結果依地區排序，同一區維持原本的先後。
+    """
     needle = q.strip().lower()
-    return [
-        job
-        for job in jobs
-        if (not needle or any(needle in f.lower() for f in (job.company, job.title, job.location)))
-        and (not company or job.company == company)
-        and (not sponsorship or job.sponsorship == sponsorship)
-        and (not remote or job.remote)
-    ]
+    kept = []
+    for job in jobs:
+        if (
+            (not needle or any(needle in f.lower() for f in (job.company, job.title, job.location)))
+            and (not company or job.company == company)
+            and (not sponsorship or job.sponsorship == sponsorship)
+            and (not remote or job.remote)
+        ):
+            kind = _classify(job)
+            if _level_ok(level, kind) and (not region or kind[1] == region):
+                kept.append((_REGION_RANK[kind[1]], job))
+    kept.sort(key=lambda pair: pair[0])
+    return [job for _, job in kept]
 
 
 def _paginate[T](items: list[T], page: int, size: int) -> tuple[list[T], int, int]:
@@ -514,6 +555,8 @@ def create_app(
         company: str = "",
         sponsorship: str = "",
         remote: bool = False,
+        level: str = "",
+        region: str = "",
         page: int = 1,
     ) -> Response:
         defaults = _FETCH_DEFAULTS | {
@@ -526,14 +569,20 @@ def create_app(
         previous = {key: last[key] for key in _FETCH_KEYS} if last else {}
         saved_jobs = store.list_jobs()
         sponsorship = sponsorship if sponsorship in _SPONSORSHIPS else ""
-        matched = _filter_jobs(saved_jobs, q, company, sponsorship, remote)
+        level = level if level in _LEVELS else ""
+        region = region if region in _REGIONS else ""
+        matched = _filter_jobs(saved_jobs, q, company, sponsorship, remote, level, region)
+        hidden = 0
+        if not level:
+            everything = _filter_jobs(saved_jobs, q, company, sponsorship, remote, "all", region)
+            hidden = len(everything) - len(matched)
         rows, page, pages = _paginate(matched, page, _PAGE_SIZE)
         filters = {"q": q.strip(), "company": company, "sponsorship": sponsorship}
-        filters |= {"remote": "1" if remote else ""}
+        filters |= {"remote": "1" if remote else "", "level": level, "region": region}
 
-        def page_href(number: int) -> str:
+        def page_href(number: int, **changes: str | int) -> str:
             kept = {key: value for key, value in filters.items() if value}
-            return "/jobs?" + urlencode(kept | {"page": number})
+            return "/jobs?" + urlencode(kept | {"page": number} | changes)
 
         context = freshness() | {
             "error": error,
@@ -542,6 +591,8 @@ def create_app(
             "jobs": rows,
             "total": len(saved_jobs),
             "matched": len(matched),
+            "hidden": hidden,
+            "show_all_href": page_href(1, level="all"),
             "companies": sorted({job.company for job in saved_jobs}),
             "filters": filters,
             "page": page,
@@ -833,6 +884,8 @@ def create_app(
         company: str = "",
         sponsorship: str = "",
         remote: str = "",
+        level: str = "",
+        region: str = "",
         page: str = "",
     ) -> Response:
         return jobs_page(
@@ -841,6 +894,8 @@ def create_app(
             company=company,
             sponsorship=sponsorship,
             remote=remote == "1",
+            level=level,
+            region=region,
             page=_page_number(page),
         )
 

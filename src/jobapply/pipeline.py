@@ -73,7 +73,9 @@ def run_once(
     }  # 不用職稱關鍵字：它會把相鄰職務濾掉
     store.upsert_jobs(jobs.filter_jobs(found, **conditions))
     with_content = [job for job in store.list_jobs() if job.description]
-    candidates = jobs.filter_jobs(with_content, **conditions)
+    candidates = [
+        job for job in jobs.filter_jobs(with_content, **conditions) if not jobs.is_experienced(job)
+    ]
     update(stage="正在粗篩", fetched=len(found), candidates=len(candidates))
     if not candidates:
         reasons = "；".join(failures)

@@ -78,11 +78,25 @@
       {% endfor %}
     </select>
   </label>
+  <label class="!m-0">資歷
+    <select class="select select-sm block mt-1" name="level">
+      {% for value, text in [("", "不含資深（預設）"), ("all", "全部"), ("intern", "實習"), ("entry", "新鮮人"), ("unmarked", "沒標資歷"), ("senior", "資深")] %}
+      <option value="{{ value }}" {{ 'selected' if value == filters.level }}>{{ text }}</option>
+      {% endfor %}
+    </select>
+  </label>
+  <label class="!m-0">地區
+    <select class="select select-sm block mt-1" name="region">
+      {% for value, text in [("", "全部地區"), ("oc", "橘郡（爾灣附近）"), ("la", "洛杉磯一帶"), ("ca", "加州其他地方"), ("remote", "美國遠端")] %}
+      <option value="{{ value }}" {{ 'selected' if value == filters.region }}>{{ text }}</option>
+      {% endfor %}
+    </select>
+  </label>
   <label class="flex items-center gap-2 cursor-pointer !m-0 h-8"><input type="checkbox" name="remote" value="1" class="checkbox checkbox-sm" {{ 'checked' if filters.remote }}> 只看遠端</label>
   <button class="btn btn-primary btn-sm whitespace-nowrap" type="submit">套用</button>
   <a class="link h-8 inline-flex items-center whitespace-nowrap" href="/jobs">清除條件</a>
 </form>
-<p class="text-base-content/65">符合條件 {{ matched }} 則，第 {{ page }}／{{ pages }} 頁</p>
+<p class="text-base-content/65">符合條件 {{ matched }} 則，第 {{ page }}／{{ pages }} 頁{% if hidden %}　另有 {{ hidden }} 則資深職缺沒顯示<a class="link ml-1" href="{{ show_all_href }}">顯示全部</a>{% endif %}</p>
 {% endif %}
 {% if jobs %}
 <div class="rounded-box border border-base-300 bg-base-100 mt-10" data-plat="jobs-table">

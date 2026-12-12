@@ -82,6 +82,11 @@ TOP_AT_BUTTON_JS = """(id) => {
     return !!top.closest('#pet');
 }"""
 
+PET_CENTER_JS = """() => {
+    const r = document.querySelector('#pet button').getBoundingClientRect();
+    return [r.left + r.width / 2, r.top + r.height / 2];
+}"""
+
 BUBBLE_BOX_JS = """() => {
     const r = document.querySelector('#pet .pet-bubble').getBoundingClientRect();
     return {left: r.left, right: r.right, top: r.top, bottom: r.bottom,
@@ -171,6 +176,12 @@ def edits_set_to(site: Site, status: str | None) -> Iterator[Application]:
 
 def measure(page: Page) -> dict:
     return page.evaluate(MEASURE_JS)
+
+
+def click_pet_center(page: Page) -> None:
+    """小夥伴本體不接收滑鼠，所以用座標點它當下的中心，不用 locator。"""
+    x, y = page.evaluate(PET_CENTER_JS)
+    page.mouse.click(x, y)
 
 
 def assert_standing_ok(sample: dict, where: str) -> None:
@@ -307,7 +318,7 @@ def test_busy_form_makes_it_think(site: Site, page: Page) -> None:
 def test_clicking_it_says_something_inside_the_window(site: Site, page: Page, width: int) -> None:
     open_page(page, site.base, width)
     page.wait_for_timeout(1500)
-    page.locator("#pet button").click()
+    click_pet_center(page)
     bubble = page.locator("#pet .pet-bubble")
     expect(bubble).to_be_visible()
     data = page.evaluate("() => window.Companion")
@@ -336,18 +347,159 @@ def test_bubble_does_not_take_clicks(site: Site, page: Page) -> None:
     assert not hit, "泡泡接收點擊，會擋住底下的按鈕"
 
 
-def test_pet_body_still_takes_clicks(site: Site, page: Page) -> None:
-    open_page(page, site.base, 1440)
-    page.wait_for_timeout(500)
-    ok = page.evaluate(
-        """() => {
-            const button = document.querySelector('#pet button');
-            const r = button.getBoundingClientRect();
-            const top = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
-            return top === button || button.contains(top);
-        }"""
+@contextmanager
+def still_pet_page(site: Site, browser: Browser, path: str) -> Iterator[Page]:
+    """減少動態：小夥伴固定站在頁首的站台，不用靠等待去賭它在哪。"""
+    context = browser.new_context(
+        reduced_motion="reduce", viewport={"width": 1440, "height": HEIGHT}
     )
-    assert ok, "小夥伴本體點不到"
+    context.add_init_script(SEEN_GUIDE)
+    page = context.new_page()
+    try:
+        page.goto(site.base + path)
+        expect(page.locator("#pet")).to_be_visible()
+        yield page
+    finally:
+        context.close()
+
+
+# 小夥伴本體中心點底下，有沒有可以點的元素（有的話點下去會落在那個元素上，不算點到小夥伴）
+CLICKABLE_UNDER_PET_JS = """() => {
+    const r = document.querySelector('#pet button').getBoundingClientRect();
+    const x = r.left + r.width / 2, y = r.top + r.height / 2;
+    return document.elementsFromPoint(x, y).some((n) => n.closest(
+        'a[href], button, input, select, textarea, summary, label, [role=button]'));
+}"""
+
+
+COUNT_PET_CLICKS_JS = """() => {
+    window.__petClicks = 0;
+    document.addEventListener('pet:click', () => { window.__petClicks++; });
+}"""
+
+
+def test_clicking_the_pet_body_makes_it_speak(site: Site, browser: Browser) -> None:
+    with still_pet_page(site, browser, site.step3) as page:
+        assert not page.evaluate(CLICKABLE_UNDER_PET_JS), "前提不成立：小夥伴中心底下有可以點的元素"
+        page.evaluate(COUNT_PET_CLICKS_JS)
+        click_pet_center(page)
+        expect(page.locator("#pet .pet-bubble")).to_be_visible()
+        assert page.evaluate("() => window.__petClicks") == 1
+
+
+def test_pet_body_never_gets_in_the_way_of_clicks(site: Site, browser: Browser) -> None:
+    with still_pet_page(site, browser, site.step3) as page:
+        inside = page.evaluate(
+            """() => {
+                const r = document.querySelector('#pet button').getBoundingClientRect();
+                return document.elementsFromPoint(r.left + r.width / 2, r.top + r.height / 2)
+                    .some((n) => n.closest('#pet'));
+            }"""
+        )
+        assert not inside, "小夥伴本體接收滑鼠，會擋住底下的元素"
+
+
+def test_enter_on_the_focused_pet_speaks_exactly_once(site: Site, browser: Browser) -> None:
+    with still_pet_page(site, browser, site.step3) as page:
+        page.evaluate(COUNT_PET_CLICKS_JS)
+        page.locator("#pet button").focus()
+        page.keyboard.press("Enter")
+        expect(page.locator("#pet .pet-bubble")).to_be_visible()
+        assert page.evaluate("() => window.__petClicks") == 1
+
+
+def test_cursor_is_a_hand_only_when_the_pet_itself_is_under_it(
+    site: Site, browser: Browser
+) -> None:
+    with still_pet_page(site, browser, site.step3) as page:
+        hand = "() => document.documentElement.classList.contains('pet-hover')"
+        page.mouse.move(5, 300)
+        assert not page.evaluate(hand), "游標不在小夥伴身上卻變成手指"
+        x, y = page.evaluate(PET_CENTER_JS)
+        page.mouse.move(x, y)
+        assert page.evaluate(hand), "游標在小夥伴身上卻不是手指"
+        probe = page.evaluate(PROBE_OVER_PET_JS, False)
+        assert probe["overlapped"], probe
+        page.mouse.move(probe["x"], probe["y"])
+        assert not page.evaluate(hand), "游標在重疊的按鈕上，手指不該是小夥伴造成的"
+
+
+# 在小夥伴本體上放一顆 z-index 比它低的測試按鈕（留在頁面上，量完用 FINISH_PROBE_JS 拿掉），
+# 等幾幀後重讀本體矩形，確認此刻確實和按鈕相交，才在相交區中心量最上層是誰；
+# 不相交就依本體現在的位置重放（最多 60 次）。
+# 按鈕會記下自己收到幾次 click、小夥伴發了幾次 pet:click、泡泡的字有沒有變。
+PROBE_OVER_PET_JS = """async (corner) => {
+    const frames = (n) => new Promise((done) => {
+        const step = () => (n-- > 0 ? requestAnimationFrame(step) : done());
+        step();
+    });
+    const body = document.querySelector('#pet button');
+    const probe = document.createElement('button');
+    probe.id = 'probe';
+    probe.textContent = 'x';
+    const bubble = document.querySelector('#pet .pet-bubble');
+    window.__probe = {clicks: 0, petClicks: 0, text: bubble.textContent, hidden: bubble.hidden};
+    probe.addEventListener('click', () => { window.__probe.clicks++; });
+    document.addEventListener('pet:click', () => { window.__probe.petClicks++; });
+    probe.style.cssText = 'position:fixed;z-index:29;margin:0;padding:0;border:0;overflow:hidden';
+    document.body.append(probe);
+    const place = (r) => {
+        const box = corner ? {l: r.left + 4, t: r.top + 4, w: 20, h: 12}
+                           : {l: r.left, t: r.top, w: r.width, h: r.height};
+        Object.assign(probe.style, {left: box.l + 'px', top: box.t + 'px',
+                                    width: box.w + 'px', height: box.h + 'px'});
+    };
+    const at = (x, y) => document.elementsFromPoint(x, y)[0];
+    let result = {overlapped: false};
+    for (let attempt = 1; attempt <= 60 && !result.overlapped; attempt++) {
+        place(body.getBoundingClientRect());
+        await frames(4);
+        const a = body.getBoundingClientRect(), b = probe.getBoundingClientRect();
+        const l = Math.max(a.left, b.left), r = Math.min(a.right, b.right);
+        const t = Math.max(a.top, b.top), d = Math.min(a.bottom, b.bottom);
+        if (r - l < 2 || d - t < 2) continue;
+        const x = (l + r) / 2, y = (t + d) / 2, top = at(x, y);
+        result = {overlapped: true, attempt, x, y, onProbe: top === probe,
+                  top: top.id || top.tagName,
+                  mode: document.getElementById('pet').dataset.mode,
+                  center: [(a.left + a.right) / 2, (a.top + a.bottom) / 2]};
+    }
+    return result;
+}"""
+
+FINISH_PROBE_JS = """() => {
+    document.getElementById('probe').remove();
+    const bubble = document.querySelector('#pet .pet-bubble');
+    return {clicks: window.__probe.clicks, petClicks: window.__probe.petClicks,
+            bubbleChanged: bubble.textContent !== window.__probe.text
+                || bubble.hidden !== window.__probe.hidden};
+}"""
+
+
+@pytest.mark.parametrize("corner", [False, True], ids=["whole", "corner"])
+@pytest.mark.parametrize("reduced", [False, True], ids=["animated", "reduced-motion"])
+def test_pet_body_lets_clicks_through_to_what_it_overlaps(
+    site: Site, browser: Browser, reduced: bool, corner: bool
+) -> None:
+    context = browser.new_context(
+        reduced_motion="reduce" if reduced else "no-preference",
+        viewport={"width": 1440, "height": HEIGHT},
+    )
+    context.add_init_script(SEEN_GUIDE)
+    page = context.new_page()
+    try:
+        page.goto(site.base + site.step3)
+        expect(page.locator("#pet")).to_be_visible()
+        result = page.evaluate(PROBE_OVER_PET_JS, corner)
+        assert result["overlapped"], f"放了 60 次都沒有和小夥伴相交 {result}"
+        assert result["onProbe"], f"重疊處最上層是 {result['top']}，不是按鈕 {result}"
+        page.mouse.click(result["x"], result["y"])
+        done = page.evaluate(FINISH_PROBE_JS)
+        assert done["clicks"] == 1, f"點重疊處，按鈕沒有收到 click {done}"
+        assert done["petClicks"] == 0, f"點重疊處，小夥伴發了 pet:click {done}"
+        assert not done["bubbleChanged"], f"點重疊處，小夥伴卻說話了 {done}"
+    finally:
+        context.close()
 
 
 def test_reduced_motion_keeps_it_on_the_header_perch(site: Site, browser: Browser) -> None:

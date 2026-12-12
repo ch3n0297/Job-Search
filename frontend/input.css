@@ -169,9 +169,11 @@ iframe.preview {
 .chev.open { transform: rotate(90deg); }
 @media (prefers-reduced-motion: reduce) { .rise { animation: none !important; } }
 
-/* 小夥伴：容器不擋點擊，只有角色本身與對話框可以點；位置由 pet.js 用 transform 設定 */
+/* 小夥伴：整個都不接收滑鼠，不擋底下的按鈕；點擊由 pet.js 在 document 上依座標判斷，
+   游標在本體上（底下不是可以點的元素）時 pet.js 在 html 掛 pet-hover；位置由 pet.js 用 transform 設定 */
 #pet { position: fixed; top: 0; left: 0; z-index: 30; width: 56px; height: 36px; pointer-events: none; }
-#pet button { display: block; width: 56px; height: 36px; padding: 0; border: 0; background: none; cursor: pointer; pointer-events: auto; }
+#pet button { display: block; width: 56px; height: 36px; padding: 0; border: 0; background: none; pointer-events: none; }
+html.pet-hover, html.pet-hover * { cursor: pointer; }
 #pet-svg { color: #2FA98C; }
 @media (max-width: 699px) { #pet { display: none; } }
 #pet .pet-bubble {

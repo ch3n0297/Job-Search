@@ -166,7 +166,12 @@ def test_clicking_the_pet_chats_without_repeating(
     allowed = {filled(t, data["NICK"]) for t in data["LINES"]["chat"] + data["LINES"]["night"]}
     previous = ""
     for _ in range(6):
-        page.locator("#pet button").click()
+        # 小夥伴本體不接收滑鼠，用座標點它當下的中心
+        x, y = page.evaluate(
+            "() => { const r = document.querySelector('#pet button').getBoundingClientRect();"
+            " return [r.left + r.width / 2, r.top + r.height / 2]; }"
+        )
+        page.mouse.click(x, y)
         text = said(page)
         assert text in allowed, text
         assert text != previous

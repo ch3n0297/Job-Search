@@ -90,10 +90,29 @@
   }
   window.addEventListener("scroll", () => { lastActive = performance.now(); }, { passive: true, capture: true });
 
-  el.querySelector("button").addEventListener("click", () => {
+  // 小夥伴本體不接收滑鼠（永遠 pointer-events: none），不會擋住底下的按鈕。
+  // 滑鼠點擊改在 document 上依座標判斷：底下是可以點的元素就讓它處理，否則點在本體矩形內就算點到小夥伴。
+  // 鍵盤（Tab 到本體按 Enter／空白鍵）走本體自己的 click；它的目標是 button，document 這邊會略過，不會觸發兩次。
+  const CLICKABLE = "a[href], button, input, select, textarea, summary, label, [role=button]";
+  const body = el.querySelector("button");
+
+  function poke() {
     const handled = !document.dispatchEvent(new CustomEvent("pet:click", { cancelable: true }));
     if (!handled) say("我在這裡陪你。");
-  });
+  }
+
+  // 這個滑鼠事件是不是點在小夥伴本體上（不含底下是可以點的元素的情況）
+  function onPetBody(event) {
+    if (innerWidth < MIN_WIDTH || (event.target.closest && event.target.closest(CLICKABLE))) return false;
+    const r = body.getBoundingClientRect();
+    return event.clientX >= r.left && event.clientX < r.right && event.clientY >= r.top && event.clientY < r.bottom;
+  }
+
+  body.addEventListener("click", poke);
+  document.addEventListener("click", (event) => { if (onPetBody(event)) poke(); });
+  document.addEventListener("mousemove", (event) => {
+    document.documentElement.classList.toggle("pet-hover", onPetBody(event));
+  }, { passive: true });
 
   window.Pet = { say, act };
 

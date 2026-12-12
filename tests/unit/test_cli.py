@@ -136,6 +136,8 @@ class FetchWorld:
         self.requests.append(request)
         if request.url.path == "/robots.txt":
             return httpx.Response(404)
+        if request.url.path.startswith("/later/"):
+            return httpx.Response(429)
         if request.url.path.endswith("/nothing"):
             return httpx.Response(200, text="<p>nothing</p>")
         return httpx.Response(200, text=POSTING_PAGE)
@@ -215,7 +217,7 @@ def test_fetch_content_fills_jobs_and_prints_each_line_and_a_summary(
     assert lines == [
         "ok\tAcme Robotics\tEngineer j1",
         "no_data\tAcme Robotics\tEngineer j2",
-        "處理 2 則：有內文 1、沒有結構化資料 1、被擋 0、錯誤 0",
+        "處理 2 則：有內文 1、沒有結構化資料 1、被擋 0、稍後再試 0、錯誤 0",
     ]
     assert read_job(data, "j1").description == "Build robots"
     assert read_job(data, "j2").content_status == "no_data"
@@ -262,7 +264,8 @@ def test_fetch_content_limit_and_retry_are_passed_on(
     assert cli.main(["fetch-content", "--data", str(data)]) == 0
     assert "處理 1 則" in capsys.readouterr().out
     assert cli.main(["fetch-content", "--data", str(data), "--retry"]) == 0
-    assert "處理 2 則：有內文 0、沒有結構化資料 2、被擋 0、錯誤 0" in capsys.readouterr().out
+    summary = "處理 2 則：有內文 0、沒有結構化資料 2、被擋 0、稍後再試 0、錯誤 0"
+    assert summary in capsys.readouterr().out
     assert world.jobs_requested().count("https://a.example.com/nothing") == 1
 
 
@@ -297,7 +300,7 @@ def test_fetch_content_summary_mentions_skipped_jobs_only_when_there_are_some(
     capsys: pytest.CaptureFixture,
 ) -> None:
     class Summary:
-        tried, ok, no_data, blocked, error = 3, 1, 0, 0, 1
+        tried, ok, no_data, blocked, later, error = 6, 1, 0, 0, 3, 1
 
         def __init__(self, skipped: int) -> None:
             self.skipped = skipped
@@ -305,7 +308,7 @@ def test_fetch_content_summary_mentions_skipped_jobs_only_when_there_are_some(
     for skipped, tail in ((1, "、略過 1"), (0, "")):
         monkeypatch.setattr(cli, "fill_missing", lambda *a, _s=skipped, **k: Summary(_s))
         assert cli.main(["fetch-content", "--data", str(tmp_path / "data")]) == 0
-        expected = f"處理 3 則：有內文 1、沒有結構化資料 0、被擋 0、錯誤 1{tail}"
+        expected = f"處理 6 則：有內文 1、沒有結構化資料 0、被擋 0、稍後再試 3、錯誤 1{tail}"
         assert capsys.readouterr().out.splitlines() == [expected]
 
 
@@ -328,6 +331,31 @@ def test_fetch_content_with_nothing_to_do_still_finishes(
 ) -> None:
     assert cli.main(["fetch-content", "--data", str(tmp_path / "data")]) == 0
     assert capsys.readouterr().out.splitlines() == [
-        "處理 0 則：有內文 0、沒有結構化資料 0、被擋 0、錯誤 0"
+        "處理 0 則：有內文 0、沒有結構化資料 0、被擋 0、稍後再試 0、錯誤 0"
     ]
     assert world.requests == []
+
+
+def test_fetch_content_429_is_reported_as_later_and_tried_again_next_time(
+    world: FetchWorld, tmp_path: Path, capsys: pytest.CaptureFixture
+) -> None:
+    data = tmp_path / "data"
+    seed_jobs(
+        data,
+        listed("j1", "https://a.example.com/jobs/1"),
+        listed("j2", "https://c.example.com/later/1"),
+        listed("j3", "https://c.example.com/later/2"),
+    )
+    assert cli.main(["fetch-content", "--data", str(data)]) == 0
+    assert capsys.readouterr().out.splitlines() == [
+        "ok\tAcme Robotics\tEngineer j1",
+        "later\tAcme Robotics\tEngineer j2",
+        "later\tAcme Robotics\tEngineer j3",
+        "處理 3 則：有內文 1、沒有結構化資料 0、被擋 0、稍後再試 2、錯誤 0",
+    ]
+    assert world.jobs_requested().count("https://c.example.com/later/1") == 1
+    assert "https://c.example.com/later/2" not in world.jobs_requested()
+    assert read_job(data, "j2").content_status == ""
+    assert cli.main(["fetch-content", "--data", str(data)]) == 0
+    assert "處理 2 則" in capsys.readouterr().out
+    assert world.jobs_requested().count("https://c.example.com/later/1") == 2

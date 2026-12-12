@@ -5,15 +5,17 @@ import json
 import re
 import time
 from collections import Counter
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from html.parser import HTMLParser
 from itertools import zip_longest
 from typing import Any, NoReturn
+from urllib.parse import urlsplit
 from urllib.robotparser import RobotFileParser
 
 import httpx
 from pydantic import BaseModel
 
+from jobapply.ats import classify
 from jobapply.jobs import _html_to_text, detect_sponsorship, extract_salary
 from jobapply.models import Job
 from jobapply.store import Store
@@ -37,6 +39,9 @@ _BLOCK_SCAN_CHARS = 4000
 _TITLE = re.compile(r"<title[^>]*>(.*?)</title>", re.IGNORECASE | re.DOTALL)
 _REDIRECT_STATUSES = (301, 302, 303, 307, 308)
 _MAX_REDIRECTS = 5
+LATER_PREFIX = "稍後再試"  # 429 的職缺備註開頭；CLI 靠它認出「稍後再試」的職缺
+_OLD_429_NOTE_SUFFIX = "：429"  # 舊版把 429 記成 blocked 時，備註的結尾
+SHARED_INTERVALS = {"myworkdayjobs.com": 30.0, "myworkdaysite.com": 30.0}
 
 
 class PageContent(BaseModel):
@@ -182,6 +187,10 @@ class Blocked(Exception):
     """這個網站擋下了請求；訊息寫原因。"""
 
 
+class RetryLater(Blocked):
+    """網站要我們稍後再試（429）；同一輪不再碰那個主機，下次執行會再試。"""
+
+
 class PoliteClient:
     """轉址由它自己跟；傳進來的 httpx.Client 上設的預設標頭與認證會被帶到轉址後的主機，
     所以不要在上面設。"""
@@ -194,22 +203,24 @@ class PoliteClient:
         max_interval: float = 30.0,
         sleep: Callable[[float], None] = time.sleep,
         clock: Callable[[], float] = time.monotonic,
+        shared_intervals: Mapping[str, float] | None = None,
     ) -> None:
         self._client = client
         self._min_interval = min_interval
         self._max_interval = max_interval
         self._sleep = sleep
         self._clock = clock
+        self._shared = dict(SHARED_INTERVALS if shared_intervals is None else shared_intervals)
         self._robots: dict[str, RobotFileParser | None] = {}
         self._crawl_delay: dict[str, float] = {}
-        self._last_request: dict[str, float] = {}
-        self._blocked: dict[str, str] = {}
+        self._last_request: dict[str, float] = {}  # 鍵是主機，或共用組的名字
+        self._blocked: dict[str, tuple[type[Blocked], str]] = {}
 
-    def get(self, url: str) -> httpx.Response:
+    def get(self, url: str, *, accept: str | None = None) -> httpx.Response:
         current = httpx.URL(url)  # 呼叫的人給的壞連結，在邊界之外照舊丟 InvalidURL
         for _ in range(_MAX_REDIRECTS + 1):
             try:
-                response = self._get_once(current)
+                response = self._get_once(current, accept)
                 target = _redirect_target(current, response)
             except (Blocked, httpx.HTTPError):
                 raise
@@ -229,40 +240,57 @@ class PoliteClient:
         except Exception:  # robots 的內容讓查詢壞掉，就當作沒有規則
             return False
 
-    def _get_once(self, url: httpx.URL) -> httpx.Response:
+    def _get_once(self, url: httpx.URL, accept: str | None = None) -> httpx.Response:
         site = _site(url)
         self._rules(url)
-        response = self._send(site, url)
+        response = self._send(site, url, accept)
         reason = _block_reason(response)
         if reason:
-            self._block(site, reason)
+            self._block(site, reason, RetryLater if response.status_code == 429 else Blocked)
         return response
 
-    def _block(self, site: str, reason: str) -> NoReturn:
-        self._blocked[site] = f"{site}：{reason}"
-        raise Blocked(self._blocked[site])
+    def _block(self, site: str, reason: str, kind: type[Blocked] = Blocked) -> NoReturn:
+        self._blocked[site] = (kind, f"{site}：{reason}")
+        raise kind(self._blocked[site][1])
 
-    def _interval(self, site: str) -> float:
+    def _group(self, url: httpx.URL) -> str | None:
+        host = url.host.rstrip(".")
+        return next((key for key in self._shared if host == key or host.endswith(f".{key}")), None)
+
+    def _interval(self, site: str, group: str | None) -> float:
         crawl_delay = self._crawl_delay.get(site, 0)
+        if group is not None:  # 我們自己選的下限，不受 max_interval 封頂
+            return float(max(self._shared[group], min(crawl_delay, self._max_interval)))
         return float(min(max(self._min_interval, crawl_delay), self._max_interval))
 
-    def _send(self, site: str, url: httpx.URL) -> httpx.Response:
-        last = self._last_request.get(site)
+    def _send(self, site: str, url: httpx.URL, accept: str | None = None) -> httpx.Response:
+        group = self._group(url)
+        key = site if group is None else group
+        last = self._last_request.get(key)
         if last is not None:
-            interval = self._interval(site)
+            interval = self._interval(site, group)
             wait = min(interval, interval - (self._clock() - last))
             if wait > 0:
                 self._sleep(wait)
+        headers = {"User-Agent": USER_AGENT}
+        if accept is not None:
+            headers["Accept"] = accept
+        self._client.cookies.clear()  # 不帶、不累積 cookie：不管呼叫端給的 client 是什麼樣子
+        request = self._client.build_request("GET", url, headers=headers)
+        if request.headers.get("cookie") == self._client.headers.get("cookie"):
+            request.headers.pop("cookie", None)  # 呼叫端 client 預設標頭裡的 Cookie 不帶
         try:
-            return self._client.get(url, headers={"User-Agent": USER_AGENT}, follow_redirects=False)
+            return self._client.send(request, follow_redirects=False)
         finally:
-            self._last_request[site] = self._clock()
+            self._client.cookies.clear()
+            self._last_request[key] = self._clock()
 
     def _rules(self, url: httpx.URL) -> RobotFileParser | None:
         """回傳這個主機的 robots 規則；None 代表沒有規則。結果（含「沒有規則」）只讀一次。"""
         site = _site(url)
         if site in self._blocked:
-            raise Blocked(self._blocked[site])
+            kind, message = self._blocked[site]
+            raise kind(message)
         if site not in self._robots:
             robots_url = url.copy_with(path="/robots.txt", query=None, fragment=None)
             try:
@@ -276,7 +304,7 @@ class PoliteClient:
     def _read_robots(self, site: str, robots_url: httpx.URL) -> RobotFileParser | None:
         response = self._send(site, robots_url)
         if response.status_code == 429:
-            self._block(site, "429")
+            self._block(site, "429", RetryLater)
         if response.status_code != 200:
             return None
         parser = RobotFileParser()
@@ -294,12 +322,19 @@ def _redirect_target(url: httpx.URL, response: httpx.Response) -> httpx.URL | No
 
 
 def _site(url: httpx.URL) -> str:
-    return url.netloc.decode()
+    """被擋紀錄與 robots 快取的鍵：主機名結尾的點不算（a.example.com. 就是 a.example.com）。"""
+    host = url.host.rstrip(".")
+    if ":" in host:
+        host = f"[{host}]"
+    return host if url.port is None else f"{host}:{url.port}"
 
 
 def _block_reason(response: httpx.Response) -> str:
     if response.status_code in _BLOCK_STATUSES:
         return str(response.status_code)
+    media_type = response.headers.get("content-type", "").split(";")[0].strip().lower()
+    if media_type == "application/json":
+        return ""  # JSON 是資料不是頁面，內文裡的片語不代表被擋
     head = response.text[:_BLOCK_SCAN_CHARS]
     if _BLOCK_PHRASE in head.lower():
         return _BLOCK_PHRASE
@@ -314,6 +349,7 @@ class FillSummary(BaseModel):
     no_data: int = 0
     blocked: int = 0
     error: int = 0
+    later: int = 0
     skipped: int = 0
 
 
@@ -336,21 +372,37 @@ def fill_missing(
         if latest is None or latest.description != "":
             skipped += 1
             continue
-        update = _filled(latest, outcome) if isinstance(outcome, PageContent) else outcome
-        updated = Job.model_validate({**latest.model_dump(), **update})
+        updated = _storable(latest, outcome)
         store.upsert_jobs([updated])
-        counts[updated.content_status] += 1
+        counts[updated.content_status or "later"] += 1  # 空字串只會是「稍後再試」
         if progress is not None:
             progress(updated)
     return FillSummary(tried=sum(counts.values()) + skipped, skipped=skipped, **counts)
+
+
+def _storable(job: Job, outcome: PageContent | dict[str, Any]) -> Job:
+    """邊界：遠端內容變成可以存的職缺。內容讓任何一步壞掉，就只算這一則存不下來。"""
+    try:
+        update = _filled(job, outcome) if isinstance(outcome, PageContent) else outcome
+        updated = Job.model_validate({**job.model_dump(), **update})
+        updated.model_dump_json()  # 試算：序列化不了的內容在這裡就現形
+    except Exception as exc:
+        note = f"內容存不下來：{type(exc).__name__}"
+        return job.model_copy(update={"content_status": "error", "content_note": note})
+    return updated
 
 
 def _wants_fill(job: Job, retry: bool) -> bool:
     return (
         job.description == ""
         and job.url.startswith(("http://", "https://"))
-        and (retry or job.content_status == "")
+        and (retry or job.content_status == "" or _blocked_by_429(job))
     )
+
+
+def _blocked_by_429(job: Job) -> bool:
+    """舊版把 429 記成 blocked；這一版把它們當成還沒試過。"""
+    return job.content_status == "blocked" and job.content_note.endswith(_OLD_429_NOTE_SUFFIX)
 
 
 def _host_of(url: str) -> str:
@@ -370,15 +422,24 @@ def _fill_order(jobs: list[Job]) -> list[Job]:
 
 
 def _fetch_outcome(client: PoliteClient, job: Job) -> PageContent | dict[str, Any]:
-    """讀職缺頁：讀到內文就回內文，否則回要寫進職缺的狀態欄位。"""
+    """讀職缺頁（Workday 讀它的資料端點）：讀到內文就回內文，否則回要寫進職缺的狀態欄位。"""
+    endpoint = _workday_endpoint(job.url)
     try:
-        response = client.get(job.url)
+        if endpoint is None:
+            response = client.get(job.url)
+        else:
+            response = client.get(endpoint, accept="application/json")
+    except RetryLater as exc:  # 要放在 Blocked 前面：429 不是永久被擋
+        host, _, reason = str(exc).partition("：")
+        return {"content_status": "", "content_note": f"{LATER_PREFIX}：{host} {reason}"}
     except Blocked as exc:
         return {"content_status": "blocked", "content_note": str(exc)}
     except (httpx.HTTPError, httpx.InvalidURL) as exc:
         return {"content_status": "error", "content_note": type(exc).__name__}
     if response.status_code != 200:
         return {"content_status": "error", "content_note": f"HTTP {response.status_code}"}
+    if endpoint is not None:
+        return _workday_outcome(response)
     try:
         content = extract_posting(response.text)
     except Exception as exc:  # 外來頁面讓解析壞掉：記下來，不拖垮整批
@@ -386,6 +447,47 @@ def _fetch_outcome(client: PoliteClient, job: Job) -> PageContent | dict[str, An
     if content is None:
         return {"content_status": "no_data", "content_note": "頁面沒有結構化的職缺內文"}
     return content
+
+
+def _workday_endpoint(url: str) -> str | None:
+    """Workday 職缺連結對應的資料端點；認不出來或缺資料就回 None（照舊讀職缺頁）。"""
+    ref = classify(url)
+    if ref.system != "workday" or not ref.board or not ref.site:
+        return None
+    path = urlsplit(url).path  # classify 已經用同一個函式解析過，這裡不會再丟 ValueError
+    start = path.find("/job/")
+    if start < 0:
+        return None
+    return f"https://{ref.host}/wday/cxs/{ref.board}/{ref.site}{path[start:]}"
+
+
+def _workday_outcome(response: httpx.Response) -> PageContent | dict[str, Any]:
+    try:  # 邊界：外來的回應讓解析出任何問題，都只算這一則讀不懂
+        content = _workday_content(response)
+    except Exception:
+        return {"content_status": "error", "content_note": "資料端點的回應讀不懂"}
+    if content is None:
+        return {"content_status": "no_data", "content_note": "資料端點沒有內文"}
+    return content
+
+
+def _workday_content(response: httpx.Response) -> PageContent | None:
+    data = json.loads(response.text)
+    info = data.get("jobPostingInfo") if isinstance(data, dict) else None
+    if not isinstance(info, dict):
+        raise ValueError("沒有 jobPostingInfo")
+    raw = info.get("jobDescription")
+    description = _html_to_text(html.unescape(raw)) if isinstance(raw, str) else ""
+    if not description:
+        return None
+    extra = info.get("additionalLocations")
+    places = [info.get("location"), *(extra if isinstance(extra, list) else [])]
+    return PageContent(
+        description=description,
+        title=_text(info.get("title")),
+        location="; ".join(text for place in places if (text := _text(place))),
+        posted_at=_date(info.get("startDate")),
+    )
 
 
 def _filled(job: Job, content: PageContent) -> dict[str, Any]:

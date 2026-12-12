@@ -11,7 +11,7 @@ import uvicorn
 from jobapply import discover
 from jobapply.llm import LLMError, get_llm
 from jobapply.models import Job
-from jobapply.pagefetch import PoliteClient, fill_missing
+from jobapply.pagefetch import LATER_PREFIX, PoliteClient, fill_missing
 from jobapply.store import Store
 from jobapply.web.app import create_app
 
@@ -37,7 +37,9 @@ def _printable(text: str) -> str:
 
 
 def _print_job(job: Job) -> None:
-    print(f"{job.content_status}\t{_printable(job.company)}\t{_printable(job.title)}", flush=True)
+    later = job.content_status == "" and job.content_note.startswith(LATER_PREFIX)
+    status = "later" if later else job.content_status
+    print(f"{status}\t{_printable(job.company)}\t{_printable(job.title)}", flush=True)
 
 
 def _limit(text: str) -> int:
@@ -64,7 +66,7 @@ def _fetch_content(args: argparse.Namespace) -> int:
     skipped = f"、略過 {summary.skipped}" if summary.skipped > 0 else ""
     print(
         f"處理 {summary.tried} 則：有內文 {summary.ok}、沒有結構化資料 {summary.no_data}、"
-        f"被擋 {summary.blocked}、錯誤 {summary.error}{skipped}"
+        f"被擋 {summary.blocked}、{LATER_PREFIX} {summary.later}、錯誤 {summary.error}{skipped}"
     )
     return 0
 

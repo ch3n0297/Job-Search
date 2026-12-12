@@ -1,6 +1,8 @@
 import json
 from collections.abc import Callable, Iterator
+from itertools import pairwise
 from pathlib import Path
+from typing import Any
 from urllib.robotparser import RobotFileParser
 
 import httpx
@@ -14,6 +16,7 @@ from jobapply.pagefetch import (
     FillSummary,
     PageContent,
     PoliteClient,
+    RetryLater,
     extract_posting,
     fill_missing,
 )
@@ -815,11 +818,14 @@ GUARD_CASES: dict[str, GuardCase] = {
 }
 
 
-@pytest.mark.parametrize("case", GUARD_CASES.values(), ids=GUARD_CASES.keys())
+RETRY_LATER_CASES = {"429", "robots-429"}
+
+
+@pytest.mark.parametrize("name", GUARD_CASES.keys())
 def test_polite_remote_responses_only_raise_blocked_or_http_errors(
-    case: GuardCase, monkeypatch: pytest.MonkeyPatch
+    name: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    make_site, expect_blocked, patch = case
+    make_site, expect_blocked, patch = GUARD_CASES[name]
     if patch is not None:
         patch(monkeypatch)
     site = make_site()
@@ -833,7 +839,8 @@ def test_polite_remote_responses_only_raise_blocked_or_http_errors(
     for index, call in enumerate(calls):
         try:
             call()
-        except Blocked:
+        except Blocked as exc:
+            assert isinstance(exc, RetryLater) == (name in RETRY_LATER_CASES), type(exc)
             if sent_when_blocked is None:
                 sent_when_blocked = len(site.requests)
         except httpx.HTTPError:
@@ -1183,7 +1190,7 @@ def test_fill_keeps_location_and_date_the_list_already_gave(store: Store) -> Non
 
 def test_fill_blocked_host_is_asked_once_and_the_rest_are_marked_blocked(store: Store) -> None:
     seed(store, listed("j1", A1), listed("j2", A2), listed("j3", A3))
-    site = Site(pages={A1: httpx.Response(429)})
+    site = Site(pages={A1: httpx.Response(403)})
     summary = run(store, site)
     assert summary == FillSummary(tried=3, blocked=3)
     assert site.count("https://a.example.com/jobs") == 1
@@ -1506,3 +1513,927 @@ def test_fill_an_upside_down_salary_range_is_not_written_and_does_not_stop_the_b
     assert job.content_status == "ok"
     assert (job.salary_min, job.salary_max, job.salary_text) == (None, None, "old")
     assert stored(store, "j3").description == "Weld parts"
+
+
+# --- 429 是「稍後再試」，403 與擋人頁仍是「被擋」 ---
+
+
+def test_retry_later_is_a_kind_of_blocked() -> None:
+    assert issubclass(RetryLater, Blocked)
+
+
+def test_polite_429_raises_retry_later_and_names_the_host() -> None:
+    site = Site(pages={"/jobs/1": httpx.Response(429)})
+    client, _ = polite(site)
+    with pytest.raises(RetryLater) as info:
+        client.get("https://example.com/jobs/1")
+    assert "example.com" in str(info.value)
+    assert "429" in str(info.value)
+
+
+def test_polite_429_beats_the_block_phrase_in_the_cloudflare_page() -> None:
+    page = httpx.Response(429, text="<h1>Enable JavaScript and cookies to continue</h1>")
+    client, _ = polite(Site(pages={"/jobs/1": page}))
+    with pytest.raises(RetryLater):
+        client.get("https://example.com/jobs/1")
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        httpx.Response(403),
+        httpx.Response(403, text="<h1>Enable JavaScript and cookies to continue</h1>"),
+        httpx.Response(200, text="<title>Just a moment...</title>"),
+    ],
+    ids=["403", "403-with-phrase", "block-title"],
+)
+def test_polite_403_and_block_pages_stay_blocked_and_are_not_retry_later(
+    response: httpx.Response,
+) -> None:
+    client, _ = polite(Site(pages={"/jobs/1": response}))
+    with pytest.raises(Blocked) as info:
+        client.get("https://example.com/jobs/1")
+    assert not isinstance(info.value, RetryLater)
+    with pytest.raises(Blocked) as again:
+        client.get("https://example.com/jobs/2")
+    assert not isinstance(again.value, RetryLater)
+
+
+def test_polite_robots_429_raises_retry_later_for_get_and_disallowed() -> None:
+    site = Site(robots=429)
+    client, _ = polite(site)
+    with pytest.raises(RetryLater):
+        client.get("https://example.com/jobs/1")
+    with pytest.raises(RetryLater):
+        client.disallowed("https://example.com/jobs/2")
+    assert site.urls() == ["https://example.com/robots.txt"]
+
+
+def test_polite_429_after_a_redirect_is_retry_later_on_the_host_that_answered() -> None:
+    site = Site(pages={A_PAGE: redirect(B_PAGE), B_PAGE: httpx.Response(429)})
+    client, _ = polite(site)
+    with pytest.raises(RetryLater) as info:
+        client.get(A_PAGE)
+    assert "b.example.com" in str(info.value)
+
+
+# --- 429 之後同一輪不再碰那個主機（不變式 4） ---
+
+ACME_WD = "https://acme.wd5.myworkdayjobs.com"
+GLOBEX_WD = "https://globex.wd1.myworkdayjobs.com"
+WD_JOB = f"{ACME_WD}/en-US/External/job/Austin-TX/Robotics-Engineer_R-1001"
+WD_JOB2 = f"{ACME_WD}/en-US/External/job/Austin-TX/Welder_R-1002"
+WD_API = f"{ACME_WD}/wday/cxs/acme/External/job/Austin-TX/Robotics-Engineer_R-1001"
+WD_API2 = f"{ACME_WD}/wday/cxs/acme/External/job/Austin-TX/Welder_R-1002"
+GLOBEX_JOB = f"{GLOBEX_WD}/External/job/Reno-NV/Machinist_R-7"
+GLOBEX_API = f"{GLOBEX_WD}/wday/cxs/globex/External/job/Reno-NV/Machinist_R-7"
+
+AFTER_429: dict[str, tuple[Callable[[], Site], str, str]] = {
+    "page": (lambda: Site(pages={A1: httpx.Response(429)}), A1, A2),
+    "robots": (lambda: Site(robots=429), A1, A2),
+    "workday-endpoint": (lambda: Site(pages={WD_API: httpx.Response(429)}), WD_JOB, WD_JOB2),
+}
+
+
+@pytest.mark.parametrize("name", AFTER_429.keys())
+def test_after_a_429_that_host_is_not_asked_again_this_round(store: Store, name: str) -> None:
+    make_site, first, second = AFTER_429[name]
+    site = make_site()
+    seed(store, listed("j1", first), listed("j2", second))
+    client, _ = polite(site)
+    assert fill_missing(store, client) == FillSummary(tried=2, later=2)
+    sent = len(site.requests)
+    for _ in range(3):
+        with pytest.raises(RetryLater):
+            client.get(first)
+    with pytest.raises(RetryLater):
+        client.disallowed(first)
+    assert len(site.requests) == sent
+    assert fill_missing(store, client) == FillSummary(tried=2, later=2)
+    assert len(site.requests) == sent
+
+
+# --- fill_missing：429 記成稍後再試 ---
+
+
+def test_fill_429_is_marked_later_not_blocked_and_the_rest_of_the_host_follows(
+    store: Store,
+) -> None:
+    seed(store, listed("j1", A1), listed("j2", A2), listed("j3", A3))
+    site = Site(pages={A1: httpx.Response(429)})
+    summary = run(store, site)
+    assert summary == FillSummary(tried=3, later=3)
+    assert site.count("https://a.example.com/jobs") == 1
+    for job_id in ("j1", "j2", "j3"):
+        job = stored(store, job_id)
+        assert job.content_status == ""
+        assert job.content_note == "稍後再試：a.example.com 429"
+        assert job.description == ""
+
+
+def test_fill_a_later_job_is_tried_again_next_time_without_retry(store: Store) -> None:
+    seed(store, listed("j1", A1))
+    assert run(store, Site(pages={A1: httpx.Response(429)})) == FillSummary(tried=1, later=1)
+    summary = run(store, Site(pages={A1: page_with("Build robots")}))
+    assert summary == FillSummary(tried=1, ok=1)
+    assert (stored(store, "j1").content_status, stored(store, "j1").content_note) == ("ok", "")
+
+
+def test_fill_robots_429_is_marked_later_too(store: Store) -> None:
+    seed(store, listed("j1", A1))
+    site = Site(robots=429)
+    assert run(store, site) == FillSummary(tried=1, later=1)
+    assert stored(store, "j1").content_status == ""
+    assert stored(store, "j1").content_note == "稍後再試：a.example.com 429"
+    assert page_requests(site) == []
+
+
+def test_fill_403_stays_blocked_and_is_not_asked_again_without_retry(store: Store) -> None:
+    seed(store, listed("j1", A1), listed("j2", A2))
+    site = Site(pages={A1: httpx.Response(403)})
+    client, _ = polite(site)
+    assert fill_missing(store, client) == FillSummary(tried=2, blocked=2)
+    assert stored(store, "j1").content_status == "blocked"
+    assert stored(store, "j2").content_note == "a.example.com：403"
+    sent = len(site.requests)
+    assert fill_missing(store, client) == FillSummary()
+    other, _ = polite(site)
+    assert fill_missing(store, other) == FillSummary()
+    assert len(site.requests) == sent
+
+
+def test_fill_summary_counts_add_up_for_a_mixed_batch(store: Store) -> None:
+    seed(
+        store,
+        listed("j1", A1),
+        listed("j2", B1),
+        listed("j3", C1),
+        listed("j4", D1),
+        listed("j5", "https://e.example.com/jobs/1"),
+    )
+    site = Site(
+        pages={
+            A1: page_with("Build robots"),
+            B1: httpx.Response(200, text="<p>nothing</p>"),
+            C1: httpx.Response(403),
+            D1: httpx.Response(500),
+            "https://e.example.com/jobs/1": httpx.Response(429),
+        }
+    )
+    summary = run(store, site)
+    assert summary == FillSummary(tried=5, ok=1, no_data=1, blocked=1, error=1, later=1)
+    counted = summary.ok + summary.no_data + summary.blocked + summary.error + summary.later
+    assert summary.tried == counted + summary.skipped
+
+
+def test_fill_later_jobs_are_not_counted_as_skipped_when_someone_else_filled_one(
+    store: Store, tmp_path: Path
+) -> None:
+    seed(store, listed("j1", A1), listed("j2", B1))
+
+    def meddle() -> None:
+        other = Store(tmp_path / "jobapply.db")
+        try:
+            job = stored(other, "j1")
+            other.upsert_jobs([job.model_copy(update={"description": "Theirs"})])
+        finally:
+            other.close()
+
+    site = Meddling({A1: httpx.Response(429), B1: httpx.Response(429)}, meddle)
+    summary = run(store, site)
+    assert summary == FillSummary(tried=2, skipped=1, later=1)
+    assert stored(store, "j1").description == "Theirs"
+
+
+# --- 第 1 輪留下的 blocked + 429 紀錄，這一版預設也要再試 ---
+
+
+def test_fill_retries_a_job_an_earlier_version_marked_blocked_by_429(store: Store) -> None:
+    note = "acme.wd5.myworkdayjobs.com：429"
+    seed(store, listed("j1", WD_JOB, content_status="blocked", content_note=note))
+    site = Site(pages={WD_API: workday_json()})
+    assert run(store, site) == FillSummary(tried=1, ok=1)
+    assert stored(store, "j1").content_status == "ok"
+    assert stored(store, "j1").content_note == ""
+
+
+@pytest.mark.parametrize(
+    ("status", "note"),
+    [
+        ("blocked", "a.example.com：403"),
+        ("blocked", "a.example.com：just a moment"),
+        ("blocked", "a.example.com：enable javascript and cookies to continue"),
+        ("blocked", "a.example.com：4290"),
+        ("blocked", "a.example.com 429"),
+        ("blocked", ""),
+        ("no_data", "a.example.com：429"),
+        ("error", "a.example.com：429"),
+    ],
+)
+def test_fill_does_not_retry_other_old_failures_without_retry_flag(
+    store: Store, status: str, note: str
+) -> None:
+    seed(store, listed("j1", A1, content_status=status, content_note=note))
+    site = Site(pages={A1: page_with("Build robots")})
+    assert run(store, site) == FillSummary()
+    assert site.requests == []
+    assert (stored(store, "j1").content_status, stored(store, "j1").content_note) == (status, note)
+    assert run(store, site, retry=True) == FillSummary(tried=1, ok=1)
+
+
+# --- Workday 網域共用 30 秒間隔 ---
+
+
+def timed(site: Site, **options: float) -> tuple[PoliteClient, list[float]]:
+    """假時鐘：睡多久就往前走多久，並記下每個請求送出的時間。"""
+    now = [0.0]
+    stamps: list[float] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        stamps.append(now[0])
+        return site(request)
+
+    def nap(seconds: float) -> None:
+        now[0] += seconds
+
+    http = httpx.Client(transport=httpx.MockTransport(handler))
+    OPENED_CLIENTS.append(http)
+    return PoliteClient(http, sleep=nap, clock=lambda: now[0], **options), stamps
+
+
+def gaps(stamps: list[float]) -> list[float]:
+    return [later - earlier for earlier, later in pairwise(stamps)]
+
+
+def test_polite_all_workday_hosts_share_one_30_second_interval() -> None:
+    site = Site()
+    client, stamps = timed(site)
+    client.get(WD_JOB)
+    client.get(GLOBEX_JOB)
+    assert len(site.requests) == 4  # 各自的 robots 與職缺頁，robots 也算在間隔裡
+    assert gaps(stamps) == [30.0, 30.0, 30.0]
+
+
+def test_polite_workday_interval_is_not_capped_by_max_interval() -> None:
+    client, stamps = timed(Site(), max_interval=5.0)
+    client.get(WD_JOB)
+    client.get(GLOBEX_JOB)
+    assert gaps(stamps) == [30.0, 30.0, 30.0]
+
+
+@pytest.mark.parametrize(
+    ("options", "crawl_delay", "expected"),
+    [({"max_interval": 60.0}, 45, 45.0), ({}, 45, 30.0), ({}, 86400, 30.0)],
+    ids=["within-cap", "over-default-cap", "huge"],
+)
+def test_polite_workday_crawl_delay_is_capped_by_max_interval(
+    options: dict[str, float], crawl_delay: int, expected: float
+) -> None:
+    client, stamps = timed(Site(robots=f"User-agent: *\nCrawl-delay: {crawl_delay}\n"), **options)
+    client.get(WD_JOB)
+    client.get(WD_JOB2)
+    assert gaps(stamps) == [expected, expected]
+
+
+@pytest.mark.parametrize("dotted_first", [False, True])
+def test_polite_a_trailing_dot_on_the_host_is_still_the_workday_group(dotted_first: bool) -> None:
+    dotted = "https://acme.wd1.myworkdayjobs.com./External/job/Austin-TX/A_R-1"
+    client, stamps = timed(Site())
+    first, second = (dotted, GLOBEX_JOB) if dotted_first else (GLOBEX_JOB, dotted)
+    client.get(first)
+    client.get(second)
+    assert gaps(stamps) == [30.0, 30.0, 30.0]
+
+
+@pytest.mark.parametrize(
+    "other",
+    [
+        "https://myworkdayjobs.com/External/job/x",
+        "https://globex.wd1.myworkdayjobs.com/External/job/x",
+    ],
+)
+def test_polite_the_bare_workday_domain_and_its_subdomains_are_in_the_group(other: str) -> None:
+    client, stamps = timed(Site())
+    client.get(WD_JOB)
+    client.get(other)
+    assert gaps(stamps) == [30.0, 30.0, 30.0]
+
+
+def test_polite_myworkdaysite_hosts_share_an_interval() -> None:
+    client, stamps = timed(Site())
+    client.get("https://wd5.myworkdaysite.com/recruiting/acme/External/job/Austin-TX/A_R-1")
+    client.get("https://wd3.myworkdaysite.com/recruiting/globex/External/job/Reno-NV/B_R-2")
+    assert gaps(stamps) == [30.0, 30.0, 30.0]
+
+
+@pytest.mark.parametrize(
+    "other",
+    ["https://evilmyworkdayjobs.com/x", "https://myworkdayjobs.com.example.com/x"],
+)
+def test_polite_look_alike_domains_are_not_in_the_workday_group(other: str) -> None:
+    client, stamps = timed(Site())
+    client.get(WD_JOB)
+    client.get(other)
+    assert gaps(stamps)[1:] == [0.0, 2.0]
+
+
+def test_polite_other_hosts_keep_the_normal_interval_next_to_workday() -> None:
+    client, stamps = timed(Site())
+    client.get("https://a.example.com/jobs/1")
+    client.get("https://b.example.com/jobs/1")
+    assert gaps(stamps) == [2.0, 0.0, 2.0]
+
+
+def test_polite_a_blocked_workday_host_does_not_block_the_other_workday_hosts() -> None:
+    site = Site(pages={WD_JOB: httpx.Response(429)})
+    client, stamps = timed(site)
+    with pytest.raises(RetryLater):
+        client.get(WD_JOB)
+    sent = len(site.requests)
+    with pytest.raises(RetryLater):
+        client.get(WD_JOB)
+    assert len(site.requests) == sent
+    assert client.get(GLOBEX_JOB).status_code == 200
+    assert gaps(stamps)[1] == 30.0  # 兩個主機之間仍要等滿共用間隔
+
+
+# --- Workday 改讀資料端點 ---
+
+
+def workday_json(**info: object) -> httpx.Response:
+    body: dict[str, object] = {
+        "jobDescription": "<p>Build robots</p>",
+        "title": "Robotics Engineer",
+        "location": "Austin, TX",
+        "additionalLocations": ["Remote, US"],
+        "startDate": "2026-12-01",
+    }
+    body.update(info)
+    return httpx.Response(200, json={"jobPostingInfo": body})
+
+
+def test_workday_job_is_read_from_the_data_endpoint_not_the_job_page(store: Store) -> None:
+    seed(store, listed("j1", WD_JOB + "?source=feed#top"))
+    site = Site(pages={WD_API: workday_json()})
+    assert run(store, site) == FillSummary(tried=1, ok=1)
+    assert page_requests(site) == [WD_API]
+    assert stored(store, "j1").description == "Build robots"
+
+
+def test_workday_data_endpoint_is_asked_for_json() -> None:
+    site = Site(pages={WD_API: workday_json()})
+    client, _ = polite(site)
+    pagefetch._fetch_outcome(client, listed("j1", WD_JOB))
+    sent = [r for r in site.requests if r.url.path != "/robots.txt"]
+    assert [str(r.url) for r in sent] == [WD_API]
+    assert sent[0].headers["accept"] == "application/json"
+
+
+def test_workday_endpoint_redirect_hops_also_ask_for_json() -> None:
+    site = Site(pages={WD_API: redirect(WD_API2), WD_API2: workday_json()})
+    client, _ = polite(site)
+    outcome = pagefetch._fetch_outcome(client, listed("j1", WD_JOB))
+    assert isinstance(outcome, PageContent)
+    sent = [r for r in site.requests if r.url.path != "/robots.txt"]
+    assert [str(r.url) for r in sent] == [WD_API, WD_API2]
+    assert [r.headers["accept"] for r in sent] == ["application/json"] * 2
+
+
+def test_workday_myworkdaysite_job_is_read_from_the_data_endpoint() -> None:
+    page = "https://wd5.myworkdaysite.com/en-US/recruiting/acme/External/job/Austin-TX/A_R-1?x=1"
+    api = "https://wd5.myworkdaysite.com/wday/cxs/acme/External/job/Austin-TX/A_R-1"
+    site = Site(pages={api: workday_json()})
+    client, _ = polite(site)
+    outcome = pagefetch._fetch_outcome(client, listed("j1", page))
+    assert isinstance(outcome, PageContent)
+    assert [str(r.url) for r in site.requests if r.url.path != "/robots.txt"] == [api]
+
+
+def test_workday_endpoint_content_is_parsed_into_page_content() -> None:
+    padded = workday_json(jobDescription="  <p>Build robots</p>\n")
+    client, _ = polite(Site(pages={WD_API: padded}))
+    outcome = pagefetch._fetch_outcome(client, listed("j1", WD_JOB))
+    assert outcome == PageContent(
+        description="Build robots",
+        title="Robotics Engineer",
+        location="Austin, TX; Remote, US",
+        posted_at="2026-12-01",
+    )
+
+
+@pytest.mark.parametrize(
+    ("info", "location", "posted_at"),
+    [
+        ({"additionalLocations": ["Remote, US", 5, None]}, "Austin, TX; Remote, US", "2026-12-01"),
+        ({"location": 5, "additionalLocations": ["Remote, US"]}, "Remote, US", "2026-12-01"),
+        ({"additionalLocations": ["A", "B"]}, "Austin, TX; A; B", "2026-12-01"),
+        ({"additionalLocations": None}, "Austin, TX", "2026-12-01"),
+        ({"startDate": "2026-12-01T08:00:00Z"}, "Austin, TX; Remote, US", "2026-12-01"),
+        ({"startDate": "Dec 1, 2026"}, "Austin, TX; Remote, US", ""),
+        ({"startDate": None}, "Austin, TX; Remote, US", ""),
+    ],
+)
+def test_workday_endpoint_location_and_date_rules(
+    store: Store, info: dict[str, object], location: str, posted_at: str
+) -> None:
+    seed(store, listed("j1", WD_JOB))
+    run(store, Site(pages={WD_API: workday_json(**info)}))
+    job = stored(store, "j1")
+    assert (job.content_status, job.location, job.posted_at) == ("ok", location, posted_at)
+
+
+def test_workday_endpoint_fill_keeps_the_rules_of_the_existing_fill(store: Store) -> None:
+    seed(store, listed("j1", WD_JOB, location="Remote, US", posted_at="2026-01-05"))
+    body = "<p>Pay is $120,000 - $150,000 a year. We are unable to sponsor visas.</p>"
+    run(store, Site(pages={WD_API: workday_json(jobDescription=body)}))
+    job = stored(store, "j1")
+    assert (job.location, job.posted_at) == ("Remote, US", "2026-01-05")
+    assert (job.salary_min, job.salary_max) == (120000, 150000)
+    assert job.sponsorship == "no"
+    assert (job.title, job.company, job.url) == ("Robotics Engineer", "Acme Robotics", WD_JOB)
+
+
+@pytest.mark.parametrize(
+    "description", [None, 5, ["<p>x</p>"], "", "  \n ", "<p> </p>", "<br><div>&nbsp;</div>"]
+)
+def test_workday_endpoint_without_a_description_is_no_data(
+    store: Store, description: object
+) -> None:
+    seed(store, listed("j1", WD_JOB))
+    summary = run(store, Site(pages={WD_API: workday_json(jobDescription=description)}))
+    assert summary == FillSummary(tried=1, no_data=1)
+    job = stored(store, "j1")
+    assert (job.content_status, job.content_note) == ("no_data", "資料端點沒有內文")
+    assert job.description == ""
+
+
+@pytest.mark.parametrize("status", [404, 500])
+def test_workday_endpoint_other_statuses_are_errors_without_falling_back(
+    store: Store, status: int
+) -> None:
+    seed(store, listed("j1", WD_JOB))
+    site = Site(pages={WD_API: httpx.Response(status), WD_JOB: page_with("Build robots")})
+    assert run(store, site) == FillSummary(tried=1, error=1)
+    job = stored(store, "j1")
+    assert (job.content_status, job.content_note) == ("error", f"HTTP {status}")
+    assert page_requests(site) == [WD_API]
+
+
+def test_workday_endpoint_403_is_blocked_not_later(store: Store) -> None:
+    seed(store, listed("j1", WD_JOB), listed("j2", WD_JOB2))
+    site = Site(pages={WD_API: httpx.Response(403)})
+    assert run(store, site) == FillSummary(tried=2, blocked=2)
+    assert stored(store, "j2").content_note == "acme.wd5.myworkdayjobs.com：403"
+    assert page_requests(site) == [WD_API]
+
+
+def test_workday_endpoint_429_is_later_and_the_other_workday_host_still_goes(
+    store: Store,
+) -> None:
+    seed(store, listed("j1", WD_JOB), listed("j2", WD_JOB2), listed("j3", GLOBEX_JOB))
+    site = Site(pages={WD_API: httpx.Response(429), GLOBEX_API: workday_json()})
+    summary = run(store, site)
+    assert summary == FillSummary(tried=3, ok=1, later=2)
+    for job_id in ("j1", "j2"):
+        job = stored(store, job_id)
+        assert job.content_status == ""
+        assert job.content_note == "稍後再試：acme.wd5.myworkdayjobs.com 429"
+    assert stored(store, "j3").content_status == "ok"
+    assert page_requests(site) == [WD_API, GLOBEX_API]
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://acme.wd5.myworkdayjobs.com/en-US/External",
+        "https://acme.wd5.myworkdayjobs.com/",
+        "https://wd5.myworkdaysite.com/en-US/job/Austin-TX/A_R-1",
+    ],
+)
+def test_workday_link_without_board_site_or_job_path_still_reads_the_job_page(
+    store: Store, url: str
+) -> None:
+    seed(store, listed("j1", url))
+    site = Site(pages={url: page_with("Build robots")})
+    assert run(store, site) == FillSummary(tried=1, ok=1)
+    assert page_requests(site) == [url]
+
+
+def test_other_systems_still_read_the_job_page_as_before(store: Store) -> None:
+    url = "https://boards.greenhouse.io/acme/jobs/123"
+    seed(store, listed("j1", url))
+    site = Site(pages={url: page_with("Build robots")})
+    assert run(store, site) == FillSummary(tried=1, ok=1)
+    assert page_requests(site) == [url]
+    assert "application/json" not in site.requests[-1].headers.get("accept", "")
+
+
+# --- 資料端點的任意回應不會中止整批（不變式 2） ---
+
+Z1 = "https://z.example.com/jobs/1"
+ODD_FIELDS = (
+    b'{"jobPostingInfo": {"jobDescription": "ok", "location": 5, "additionalLocations": "x",'
+    b' "startDate": [], "title": {}}}'
+)
+JSON_TYPE = {"Content-Type": "application/json"}
+UNREADABLE = "資料端點的回應讀不懂"
+ENDPOINT_BODIES: dict[str, tuple[bytes, dict[str, str], str]] = {
+    "empty": (b"", JSON_TYPE, "error"),
+    "null": (b"null", JSON_TYPE, "error"),
+    "list": (b"[]", JSON_TYPE, "error"),
+    "string": (b'"x"', JSON_TYPE, "error"),
+    "empty-object": (b"{}", JSON_TYPE, "error"),
+    "info-null": (b'{"jobPostingInfo": null}', JSON_TYPE, "error"),
+    "info-list": (b'{"jobPostingInfo": []}', JSON_TYPE, "error"),
+    "not-json": (b"<html>oops</html>", {"Content-Type": "text/html"}, "error"),
+    "description-int": (b'{"jobPostingInfo": {"jobDescription": 5}}', JSON_TYPE, "no_data"),
+    "odd-fields": (ODD_FIELDS, JSON_TYPE, "ok"),
+    "deep-nesting": (b"[" * 2000 + b"]" * 2000, JSON_TYPE, "error"),
+    "charset-rot13": (
+        b'{"jobPostingInfo": {"jobDescription": "ok"}}',
+        {"Content-Type": "application/json; charset=rot13"},
+        "error",
+    ),
+}
+
+
+@pytest.mark.parametrize("name", ENDPOINT_BODIES.keys())
+def test_workday_endpoint_odd_responses_never_stop_the_batch(store: Store, name: str) -> None:
+    content, headers, expected = ENDPOINT_BODIES[name]
+    seed(store, listed("j1", A1), listed("j2", WD_JOB), listed("j3", Z1))
+    site = Site(
+        pages={
+            A1: page_with("Build robots"),
+            WD_API: httpx.Response(200, content=content, headers=headers),
+            Z1: page_with("Weld parts"),
+        }
+    )
+    summary = run(store, site)
+    assert summary.tried == 3
+    assert stored(store, "j2").content_status == expected
+    assert stored(store, "j2").content_status in {"ok", "no_data", "error"}
+    assert stored(store, "j1").content_status == "ok"
+    assert stored(store, "j3").content_status == "ok"
+    if expected == "error" and name != "charset-rot13":
+        assert stored(store, "j2").content_note == UNREADABLE
+
+
+def test_workday_endpoint_odd_fields_keep_only_what_is_usable(store: Store) -> None:
+    seed(store, listed("j1", WD_JOB))
+    content, headers, _ = ENDPOINT_BODIES["odd-fields"]
+    run(store, Site(pages={WD_API: httpx.Response(200, content=content, headers=headers)}))
+    job = stored(store, "j1")
+    assert (job.description, job.location, job.posted_at) == ("ok", "", "")
+
+
+def test_workday_endpoint_parser_failure_is_an_error_and_the_batch_continues(
+    store: Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real_loads = json.loads
+
+    def flaky(source: str | bytes, *args: Any, **kwargs: Any) -> object:
+        text = source.decode() if isinstance(source, bytes) else str(source)
+        if "Boom" in text:
+            raise RuntimeError("解析壞了")
+        return real_loads(source, *args, **kwargs)
+
+    seed(store, listed("j1", A1), listed("j2", WD_JOB), listed("j3", Z1))
+    site = Site(
+        pages={
+            A1: page_with("Build robots"),
+            WD_API: workday_json(jobDescription="<p>Boom</p>"),
+            Z1: page_with("Weld parts"),
+        }
+    )
+    monkeypatch.setattr(json, "loads", flaky)
+    summary = run(store, site)
+    assert summary == FillSummary(tried=3, ok=2, error=1)
+    assert (stored(store, "j2").content_status, stored(store, "j2").content_note) == (
+        "error",
+        UNREADABLE,
+    )
+    assert stored(store, "j1").content_status == "ok"
+    assert stored(store, "j3").content_status == "ok"
+
+
+# --- 身分不變（不變式 3） ---
+
+
+class Cookied(Site):
+    """每個回應都想在我們這邊種 cookie：Workday 的種在整個網域，其他的種在那個主機。"""
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        response = super().__call__(request)
+        domain = "; Domain=.myworkdayjobs.com" if "myworkdayjobs" in request.url.host else ""
+        response.headers["Set-Cookie"] = f"sid=abc123{domain}; Path=/"
+        return response
+
+
+def test_polite_neither_sends_nor_keeps_cookies_the_remote_sets() -> None:
+    site = Cookied(pages={WD_JOB: redirect(GLOBEX_JOB)})
+    client, _ = polite(site)
+    for url in (WD_JOB, WD_JOB2, GLOBEX_JOB, A1, A2):
+        client.get(url)
+    assert len(site.requests) >= 8
+    for request in site.requests:
+        assert "cookie" not in request.headers, request.url
+    assert list(OPENED_CLIENTS[-1].cookies.jar) == []
+
+
+def test_every_request_keeps_the_honest_identity(store: Store) -> None:
+    seed(
+        store,
+        listed("j1", WD_JOB),
+        listed("j2", A1),
+        listed("j3", "https://b.example.com/jobs/1"),
+        listed("j4", GLOBEX_JOB),
+    )
+    site = Cookied(
+        pages={
+            WD_API: redirect(WD_API2),
+            WD_API2: workday_json(),
+            A1: page_with("Build robots"),
+            "https://b.example.com/jobs/1": redirect("https://a.example.com/jobs/9"),
+        }
+    )
+    run(store, site)
+    assert len(site.requests) >= 8
+    for request in site.requests:
+        names = {name.lower() for name in request.headers}
+        assert request.headers["user-agent"] == USER_AGENT
+        assert not names & {"cookie", "referer", "origin"}, names
+        assert not any(name.startswith(("sec-", "x-")) for name in names), names
+
+
+# --- 遠端內容到「可以存的職缺」是一個邊界 ---
+
+HUGE_SALARY = "Pay $" + "9" * 400 + " - $" + "9" * 400
+TRICKY_TEXTS = {
+    "huge-salary": HUGE_SALARY,
+    "lone-surrogate": "Build \ud800 robots",
+    "both": HUGE_SALARY + " \ud800",
+    "long": "x" * 100_000,
+    "nul": "Build\x00robots",
+}
+
+
+def workday_raw(description: str) -> httpx.Response:
+    """json.dumps 預設把孤立代理字元寫成 \\ud800；httpx 的 json= 會直接編碼失敗。"""
+    body = json.dumps({"jobPostingInfo": {"jobDescription": f"<p>{description}</p>"}})
+    return httpx.Response(200, content=body.encode(), headers=JSON_TYPE)
+
+
+STORE_BOUNDARY_PAGES: dict[str, Callable[[str], tuple[str, httpx.Response]]] = {
+    "html-page": lambda text: (A1, page_with(text)),
+    "workday-endpoint": lambda text: (WD_API, workday_raw(text)),
+}
+STORE_BOUNDARY_URLS = {"html-page": A1, "workday-endpoint": WD_JOB}
+
+
+@pytest.mark.parametrize("path", STORE_BOUNDARY_PAGES.keys())
+@pytest.mark.parametrize("name", TRICKY_TEXTS.keys())
+def test_fill_content_that_cannot_be_stored_never_stops_the_batch(
+    store: Store, path: str, name: str
+) -> None:
+    page_key, response = STORE_BOUNDARY_PAGES[path](TRICKY_TEXTS[name])
+    seed(store, listed("j1", STORE_BOUNDARY_URLS[path]), listed("j2", B1))
+    site = Site(pages={page_key: response, B1: page_with("Weld parts")})
+    summary = run(store, site)
+    assert summary.tried == 2
+    counted = summary.ok + summary.no_data + summary.blocked + summary.error + summary.later
+    assert counted + summary.skipped == 2
+    assert stored(store, "j1").content_status in {"ok", "error"}
+    if stored(store, "j1").content_status == "error":
+        assert stored(store, "j1").content_note.startswith("內容存不下來：")
+    assert stored(store, "j2").content_status == "ok"
+    assert stored(store, "j2").description == "Weld parts"
+
+
+def test_fill_failure_while_preparing_the_stored_job_is_an_error_and_the_batch_continues(
+    store: Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real = pagefetch._filled
+
+    def flaky(job: Job, content: PageContent) -> dict[str, Any]:
+        if "Boom" in content.description:
+            raise RuntimeError("組職缺壞了")
+        return real(job, content)
+
+    monkeypatch.setattr(pagefetch, "_filled", flaky)
+    seed(store, listed("j1", A1), listed("j2", B1), listed("j3", C1))
+    site = Site(
+        pages={A1: page_with("Build robots"), B1: page_with("Boom"), C1: page_with("Weld parts")}
+    )
+    summary = run(store, site)
+    assert summary == FillSummary(tried=3, ok=2, error=1)
+    job = stored(store, "j2")
+    assert (job.content_status, job.content_note) == ("error", "內容存不下來：RuntimeError")
+    assert job.description == ""
+    assert stored(store, "j3").description == "Weld parts"
+
+
+# --- JSON 回應不做擋人片語與標題比對 ---
+
+PHRASE = "Please enable JavaScript and cookies to continue applying."
+
+
+@pytest.mark.parametrize(
+    "description",
+    [PHRASE, "<title>Access Denied</title>"],
+    ids=["phrase", "title"],
+)
+@pytest.mark.parametrize("content_type", ["application/json", "application/json; charset=utf-8"])
+def test_workday_json_that_mentions_a_block_phrase_is_content_not_a_block(
+    store: Store, description: str, content_type: str
+) -> None:
+    def reply(text: str) -> httpx.Response:
+        body = json.dumps({"jobPostingInfo": {"jobDescription": f"<p>{text}</p>"}})
+        return httpx.Response(200, content=body.encode(), headers={"Content-Type": content_type})
+
+    seed(store, listed("j1", WD_JOB), listed("j2", WD_JOB2))
+    site = Site(pages={WD_API: reply(description), WD_API2: reply("Weld parts")})
+    assert run(store, site) == FillSummary(tried=2, ok=2)
+    assert stored(store, "j2").description == "Weld parts"
+    assert page_requests(site) == [WD_API, WD_API2]
+
+
+def test_polite_html_with_the_same_phrase_is_still_blocked() -> None:
+    page = httpx.Response(
+        200, text=f"<p>{PHRASE}</p>", headers={"Content-Type": "text/html; charset=utf-8"}
+    )
+    client, _ = polite(Site(pages={"/jobs/1": page}))
+    with pytest.raises(Blocked) as info:
+        client.get("https://example.com/jobs/1")
+    assert not isinstance(info.value, RetryLater)
+
+
+@pytest.mark.parametrize(("status", "kind"), [(403, Blocked), (429, RetryLater)])
+def test_polite_json_with_a_blocking_status_is_still_blocked(
+    status: int, kind: type[Blocked]
+) -> None:
+    page = httpx.Response(status, json={"error": PHRASE})
+    client, _ = polite(Site(pages={"/jobs/1": page}))
+    with pytest.raises(Blocked) as info:
+        client.get("https://example.com/jobs/1")
+    assert type(info.value) is kind
+
+
+# --- 第 2 次審查：呼叫端 client 自帶的 cookie 與標頭 ---
+
+
+def polite_over(http: httpx.Client) -> PoliteClient:
+    OPENED_CLIENTS.append(http)
+    return PoliteClient(http, sleep=lambda seconds: None, clock=lambda: 0.0)
+
+
+def preset_in_constructor(site: Site) -> httpx.Client:
+    return httpx.Client(cookies={"sid": "x"}, transport=httpx.MockTransport(site))
+
+
+def preset_in_jar(site: Site) -> httpx.Client:
+    http = httpx.Client(transport=httpx.MockTransport(site))
+    http.cookies.set("pre", "1", domain=".myworkdayjobs.com")
+    return http
+
+
+@pytest.mark.parametrize("make", [preset_in_constructor, preset_in_jar])
+def test_polite_does_not_send_cookies_the_caller_client_already_holds(
+    make: Callable[[Site], httpx.Client],
+) -> None:
+    site = Site()
+    client = polite_over(make(site))
+    for url in (WD_JOB, GLOBEX_JOB, A1, "http://b.example.com:8080/jobs/1"):
+        client.get(url)
+    assert site.requests[0].url.path == "/robots.txt"
+    assert len(site.requests) == 8
+    for request in site.requests:
+        assert "cookie" not in request.headers, request.url
+
+
+def test_polite_does_not_send_a_cookie_header_the_caller_client_has_by_default() -> None:
+    site = Site(pages={A1: redirect(B_PAGE)})
+    http = httpx.Client(headers={"Cookie": "a=b"}, transport=httpx.MockTransport(site))
+    client = polite_over(http)
+    for url in (A1, WD_JOB, "https://c.example.com/jobs/1"):
+        client.get(url)
+    assert B_PAGE in site.urls()
+    assert len(site.requests) >= 8
+    for request in site.requests:
+        assert "cookie" not in request.headers, request.url
+        assert request.headers["user-agent"] == USER_AGENT
+
+
+def test_polite_leaves_the_other_default_headers_of_the_caller_client_alone() -> None:
+    site = Site(pages={A1: redirect(B_PAGE)})
+    headers = {"Cookie": "a=b", "Accept-Language": "en"}
+    http = httpx.Client(headers=headers, transport=httpx.MockTransport(site))
+    client = polite_over(http)
+    client.get(A1)
+    assert http.headers["accept-language"] == "en"
+    assert len(site.requests) == 4
+    for request in site.requests:
+        assert "cookie" not in request.headers, request.url
+        assert request.headers["accept-language"] == "en"
+        assert request.headers["user-agent"] == USER_AGENT
+
+
+# --- 第 2 次審查：JSON 媒體型別要完全相等 ---
+
+BLOCKING_BODIES = {
+    "title": "<title>Just a moment...</title>",
+    "phrase": f"<p>{PHRASE}</p>",
+}
+
+
+@pytest.mark.parametrize("body", BLOCKING_BODIES.values(), ids=BLOCKING_BODIES.keys())
+@pytest.mark.parametrize(
+    "content_type",
+    [
+        "application/jsonp",
+        "application/json-seq",
+        "application/json5",
+        "application/jsonx; charset=utf-8",
+    ],
+)
+def test_polite_look_alike_json_types_are_still_checked_for_block_pages(
+    body: str, content_type: str
+) -> None:
+    page = httpx.Response(200, text=body, headers={"Content-Type": content_type})
+    site = Site(pages={"/jobs/1": page})
+    client, _ = polite(site)
+    with pytest.raises(Blocked) as info:
+        client.get("https://example.com/jobs/1")
+    assert type(info.value) is Blocked
+    sent = len(site.requests)
+    with pytest.raises(Blocked):
+        client.get("https://example.com/jobs/2")
+    assert len(site.requests) == sent
+
+
+@pytest.mark.parametrize("body", BLOCKING_BODIES.values(), ids=BLOCKING_BODIES.keys())
+@pytest.mark.parametrize(
+    "content_type", ["application/json", "Application/JSON; charset=utf-8", " application/json "]
+)
+def test_polite_exact_json_types_skip_the_block_page_check(body: str, content_type: str) -> None:
+    page = httpx.Response(200, text=body, headers={"Content-Type": content_type})
+    client, _ = polite(Site(pages={"/jobs/1": page}))
+    assert client.get("https://example.com/jobs/1").status_code == 200
+    assert client.get("https://example.com/jobs/2").status_code == 200
+
+
+# --- 第 2 次審查：主機名結尾的點，被擋紀錄與 robots 快取都當同一個主機 ---
+
+SPELLINGS = [
+    ("https://a.example.com/jobs/1", "https://a.example.com./jobs/2"),
+    ("https://a.example.com:8443/jobs/1", "https://a.example.com.:8443/jobs/2"),
+]
+BOTH_ORDERS = [
+    *(pytest.param(plain, dotted, id="plain-first") for plain, dotted in SPELLINGS),
+    *(pytest.param(dotted, plain, id="dotted-first") for plain, dotted in SPELLINGS),
+]
+
+
+@pytest.mark.parametrize(("first", "second"), BOTH_ORDERS)
+@pytest.mark.parametrize(("status", "kind"), [(429, RetryLater), (403, Blocked)])
+def test_polite_a_block_on_one_spelling_of_the_host_covers_the_other(
+    first: str, second: str, status: int, kind: type[Blocked]
+) -> None:
+    site = Site(pages={"/jobs/1": httpx.Response(status), "/jobs/2": httpx.Response(status)})
+    client, _ = polite(site)
+    with pytest.raises(Blocked) as info:
+        client.get(first)
+    assert type(info.value) is kind
+    sent = len(site.requests)
+    with pytest.raises(Blocked) as again:
+        client.get(second)
+    assert type(again.value) is kind
+    with pytest.raises(Blocked) as asked:
+        client.disallowed(second)
+    assert type(asked.value) is kind
+    assert len(site.requests) == sent
+
+
+@pytest.mark.parametrize(("first", "second"), BOTH_ORDERS)
+def test_polite_both_spellings_of_the_host_read_robots_once(first: str, second: str) -> None:
+    site = Site()
+    client, _ = polite(site)
+    assert client.get(first).status_code == 200
+    assert client.get(second).status_code == 200
+    assert client.disallowed(second) is False
+    assert sum(url.endswith("/robots.txt") for url in site.urls()) == 1
+
+
+@pytest.mark.parametrize(("first", "second"), BOTH_ORDERS)
+def test_polite_robots_429_on_one_spelling_of_the_host_covers_the_other(
+    first: str, second: str
+) -> None:
+    site = Site(robots=429)
+    client, _ = polite(site)
+    with pytest.raises(RetryLater):
+        client.get(first)
+    assert len(site.requests) == 1
+    with pytest.raises(RetryLater):
+        client.get(second)
+    with pytest.raises(RetryLater):
+        client.disallowed(second)
+    assert len(site.requests) == 1

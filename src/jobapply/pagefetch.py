@@ -4,6 +4,7 @@ import html
 import json
 import re
 import time
+import unicodedata
 from collections import Counter
 from collections.abc import Callable, Iterator, Mapping
 from html.parser import HTMLParser
@@ -36,6 +37,11 @@ _BLOCK_TITLES = frozenset({
     "access to this page has been denied",
 })  # fmt: skip
 _BLOCK_SCAN_CHARS = 4000
+_READABLE_CLASSES = frozenset({"L", "N"})  # Unicode 類別的第一個字母：字母、數字
+_LOOKS_BLANK = frozenset(  # 字母，但看起來像空白的填充字
+    "\N{HANGUL FILLER}\N{HANGUL CHOSEONG FILLER}\N{HANGUL JUNGSEONG FILLER}"
+    "\N{HALFWIDTH HANGUL FILLER}"
+)
 _TITLE = re.compile(r"<title[^>]*>(.*?)</title>", re.IGNORECASE | re.DOTALL)
 _REDIRECT_STATUSES = (301, 302, 303, 307, 308)
 _MAX_REDIRECTS = 5
@@ -149,10 +155,18 @@ def _date(value: Any) -> str:
     return text if _ISO_DATE.fullmatch(text) else ""
 
 
+def has_visible_text(text: str) -> bool:
+    """至少有一個字母或數字（Unicode 類別 L*、N*），而且不是看起來像空白的填充字。"""
+    return any(
+        unicodedata.category(char)[0] in _READABLE_CLASSES and char not in _LOOKS_BLANK
+        for char in text
+    )
+
+
 def _from_node(node: dict[str, Any]) -> PageContent | None:
     raw = node.get("description")
     description = _html_to_text(html.unescape(raw)) if isinstance(raw, str) else ""
-    if not description:
+    if not has_visible_text(description):
         return None
     return PageContent(
         description=description,
@@ -171,16 +185,36 @@ def _parse_block(block: str) -> Any:
         return None
 
 
-def extract_posting(markup: str) -> PageContent | None:
-    scanner = _PageScanner()
-    scanner.feed(markup)
-    scanner.close()
+def _postings_from(scanner: _PageScanner) -> Iterator[PageContent]:
     for block in scanner.blocks:
         for node in _nodes(_parse_block(block)):
             if _is_posting(node) and (content := _from_node(node)) is not None:
-                return content
+                yield content
+
+
+def _scan(markup: str) -> _PageScanner:
+    scanner = _PageScanner()
+    scanner.feed(markup)
+    scanner.close()
+    return scanner
+
+
+def extract_job_postings(markup: str) -> list[PageContent]:
+    """JSON-LD 裡所有的 JobPosting，照頁面順序；沒有 itemprop="description" 的退路。"""
+    return list(_postings_from(_scan(markup)))
+
+
+def extract_job_posting(markup: str) -> PageContent | None:
+    """頁面上第一個 JobPosting。"""
+    return next(_postings_from(_scan(markup)), None)
+
+
+def extract_posting(markup: str) -> PageContent | None:
+    scanner = _scan(markup)
+    if (content := next(_postings_from(scanner), None)) is not None:
+        return content
     description = _html_to_text("".join(scanner.pieces))
-    return PageContent(description=description) if description else None
+    return PageContent(description=description) if has_visible_text(description) else None
 
 
 class Blocked(Exception):
@@ -217,7 +251,7 @@ class PoliteClient:
         self._blocked: dict[str, tuple[type[Blocked], str]] = {}
 
     def get(self, url: str, *, accept: str | None = None) -> httpx.Response:
-        current = httpx.URL(url)  # 呼叫的人給的壞連結，在邊界之外照舊丟 InvalidURL
+        current = _checked_url(url)  # 呼叫的人給的壞連結，在邊界之外照舊丟 InvalidURL
         for _ in range(_MAX_REDIRECTS + 1):
             try:
                 response = self._get_once(current, accept)
@@ -234,7 +268,7 @@ class PoliteClient:
         return response
 
     def disallowed(self, url: str) -> bool:
-        rules = self._rules(httpx.URL(url))
+        rules = self._rules(_checked_url(url))
         try:
             return rules is not None and not rules.can_fetch(USER_AGENT, url)
         except Exception:  # robots 的內容讓查詢壞掉，就當作沒有規則
@@ -313,6 +347,18 @@ class PoliteClient:
         return parser
 
 
+def _checked_url(url: str) -> httpx.URL:
+    """邊界：呼叫端給的連結。不是 http(s)、沒有主機名、主機名解析不了，一律是 InvalidURL。"""
+    try:
+        parsed = httpx.URL(url)
+        usable = parsed.scheme in ("http", "https") and parsed.host != ""
+    except Exception as exc:  # httpx 與 idna 對壞主機名丟的例外型別不一，這裡一次收斂
+        raise httpx.InvalidURL("連結的主機名解析不了") from exc
+    if not usable:
+        raise httpx.InvalidURL("連結不是有主機名的 http(s) 連結")
+    return parsed
+
+
 def _redirect_target(url: httpx.URL, response: httpx.Response) -> httpx.URL | None:
     location = response.headers.get("location")
     if response.status_code not in _REDIRECT_STATUSES or not location:
@@ -329,18 +375,23 @@ def _site(url: httpx.URL) -> str:
     return host if url.port is None else f"{host}:{url.port}"
 
 
+def _check_reason(markup: str) -> str:
+    """頁面開頭是檢查頁（片語或標題）時，回原因；否則回空字串。"""
+    head = markup[:_BLOCK_SCAN_CHARS]
+    if _BLOCK_PHRASE in head.lower():
+        return _BLOCK_PHRASE
+    found = _TITLE.search(head)
+    title = " ".join(html.unescape(found.group(1)).lower().split()).rstrip(".…") if found else ""
+    return title if title in _BLOCK_TITLES else ""
+
+
 def _block_reason(response: httpx.Response) -> str:
     if response.status_code in _BLOCK_STATUSES:
         return str(response.status_code)
     media_type = response.headers.get("content-type", "").split(";")[0].strip().lower()
     if media_type == "application/json":
         return ""  # JSON 是資料不是頁面，內文裡的片語不代表被擋
-    head = response.text[:_BLOCK_SCAN_CHARS]
-    if _BLOCK_PHRASE in head.lower():
-        return _BLOCK_PHRASE
-    found = _TITLE.search(head)
-    title = " ".join(html.unescape(found.group(1)).lower().split()).rstrip(".…") if found else ""
-    return title if title in _BLOCK_TITLES else ""
+    return _check_reason(response.text)
 
 
 class FillSummary(BaseModel):
@@ -372,7 +423,7 @@ def fill_missing(
         if latest is None or latest.description != "":
             skipped += 1
             continue
-        updated = _storable(latest, outcome)
+        updated = apply_content(latest, outcome)
         store.upsert_jobs([updated])
         counts[updated.content_status or "later"] += 1  # 空字串只會是「稍後再試」
         if progress is not None:
@@ -380,7 +431,7 @@ def fill_missing(
     return FillSummary(tried=sum(counts.values()) + skipped, skipped=skipped, **counts)
 
 
-def _storable(job: Job, outcome: PageContent | dict[str, Any]) -> Job:
+def apply_content(job: Job, outcome: PageContent | dict[str, Any]) -> Job:
     """邊界：遠端內容變成可以存的職缺。內容讓任何一步壞掉，就只算這一則存不下來。"""
     try:
         update = _filled(job, outcome) if isinstance(outcome, PageContent) else outcome
@@ -408,7 +459,7 @@ def _blocked_by_429(job: Job) -> bool:
 def _host_of(url: str) -> str:
     try:
         return httpx.URL(url).host
-    except httpx.InvalidURL:
+    except Exception:  # 主機名解析不了的連結，idna 丟的例外不是 InvalidURL
         return ""
 
 

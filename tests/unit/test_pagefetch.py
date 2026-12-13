@@ -17,6 +17,7 @@ from jobapply.pagefetch import (
     PageContent,
     PoliteClient,
     RetryLater,
+    apply_content,
     extract_posting,
     fill_missing,
 )
@@ -175,6 +176,131 @@ def test_extract_posting_returns_none_without_posting() -> None:
     assert extract_posting("<html><body><p>Nothing here</p></body></html>") is None
     assert extract_posting("") is None
     assert extract_posting('<div itemprop="description">  </div>') is None
+
+
+# --- extract_job_posting：只認 JSON-LD 的 JobPosting ---
+
+ZWSP = "\N{ZERO WIDTH SPACE}"
+INVISIBLE = [
+    ZWSP,
+    f"{ZWSP}{ZWSP}\n\N{WORD JOINER}",
+    "\N{ZERO WIDTH NO-BREAK SPACE}",
+    " \n\t",
+    "\N{NO-BREAK SPACE}\N{IDEOGRAPHIC SPACE}",
+]
+INVISIBLE_IN_JSON_LD = [*INVISIBLE, "&#8203;"]  # 字元參照要先還原才看得出是隱形字
+LOOK_BLANK = [  # 看起來是空白、但不是空白字元的填充字、點字空白、變體選擇符、組合用的記號
+    "\N{BRAILLE PATTERN BLANK}",
+    "\N{HANGUL FILLER}",
+    "\N{HANGUL CHOSEONG FILLER}",
+    "\N{HANGUL JUNGSEONG FILLER}",
+    "\N{HALFWIDTH HANGUL FILLER}",
+    "\N{VARIATION SELECTOR-16}",
+    "\N{COMBINING GRAPHEME JOINER}",
+    "\N{KHMER VOWEL INHERENT AA}",
+    "\N{MONGOLIAN FREE VARIATION SELECTOR ONE}",
+]
+PUNCTUATION_ONLY = ["...", "—", ".", "!?"]
+
+
+def test_extract_job_posting_reads_jsonld_like_extract_posting() -> None:
+    for page in (OBJECT_PAGE, GRAPH_PAGE):
+        assert pagefetch.extract_job_posting(page) == extract_posting(page)
+        assert pagefetch.extract_job_posting(page) is not None
+
+
+def test_extract_job_postings_lists_every_posting_in_page_order() -> None:
+    blank = json.dumps(posting(description=ZWSP, title="Blank"))
+    page = ld_page(
+        json.dumps(posting(title="First")),
+        "{broken",
+        blank,
+        json.dumps({"@graph": [{"@type": "WebSite"}, posting(title="Second")]}),
+    )
+    titles = [item.title for item in pagefetch.extract_job_postings(page)]
+    assert titles == ["First", "Second"]
+    first = pagefetch.extract_job_posting(page)
+    assert first is not None
+    assert first.title == "First"
+
+
+def test_extract_job_postings_is_empty_without_a_posting() -> None:
+    assert pagefetch.extract_job_postings(MICRODATA_PAGE) == []
+    assert pagefetch.extract_job_postings("") == []
+
+
+def test_extract_job_posting_has_no_microdata_fallback() -> None:
+    assert pagefetch.extract_job_posting(MICRODATA_PAGE) is None
+    assert extract_posting(MICRODATA_PAGE) is not None
+
+
+def test_extract_job_posting_ignores_an_organization_description_next_to_a_posting() -> None:
+    footer = '<footer><p itemprop="description">Acme Robotics builds robots.</p></footer>'
+    page = ld_page(json.dumps(posting())).replace("</body>", f"{footer}</body>")
+    result = pagefetch.extract_job_posting(page)
+    assert result is not None
+    assert "builds robots" not in result.description
+    assert "Build robots" in result.description
+
+
+def test_extract_job_posting_never_raises_on_any_prefix() -> None:
+    for i in range(len(OBJECT_PAGE) + 1):
+        result = pagefetch.extract_job_posting(OBJECT_PAGE[:i])
+        assert result is None or pagefetch.has_visible_text(result.description)
+
+
+# --- has_visible_text：看不見的字不算內文 ---
+
+
+@pytest.mark.parametrize("text", ["", *INVISIBLE, *PUNCTUATION_ONLY, f"{ZWSP}.{ZWSP}"])
+def test_text_without_visible_characters_is_not_visible(text: str) -> None:
+    assert pagefetch.has_visible_text(text) is False
+
+
+@pytest.mark.parametrize("char", LOOK_BLANK)
+def test_characters_that_only_look_blank_are_not_visible(char: str) -> None:
+    assert pagefetch.has_visible_text(char * 5) is False
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["a", f"a{ZWSP}b", "內文", "職缺", "3", f"{ZWSP} x \N{ZERO WIDTH NO-BREAK SPACE}", "...a..."],
+)
+def test_text_with_a_letter_or_digit_is_visible(text: str) -> None:
+    assert pagefetch.has_visible_text(text) is True
+
+
+def test_a_filler_next_to_a_letter_does_not_hide_the_letter() -> None:
+    assert pagefetch.has_visible_text("\N{HANGUL FILLER}" * 5 + "a") is True
+
+
+@pytest.mark.parametrize(
+    "description", [*INVISIBLE_IN_JSON_LD, *[c * 5 for c in LOOK_BLANK], *PUNCTUATION_ONLY]
+)
+def test_a_posting_whose_description_is_invisible_counts_as_having_none(description: str) -> None:
+    page = ld_page(json.dumps(posting(description=description)))
+    assert pagefetch.extract_job_posting(page) is None
+    assert extract_posting(page) is None
+
+
+def test_an_invisible_description_does_not_stop_the_search_for_a_real_one() -> None:
+    blank = json.dumps(posting(description=ZWSP, title="Blank"))
+    page = ld_page(blank, json.dumps(posting(title="Real")))
+    for read in (pagefetch.extract_job_posting, extract_posting):
+        result = read(page)
+        assert result is not None
+        assert result.title == "Real"
+
+
+def test_microdata_with_only_invisible_characters_is_no_content() -> None:
+    page = f'<div itemprop="description">{ZWSP}{ZWSP}</div>'
+    assert extract_posting(page) is None
+
+
+def test_a_description_with_an_invisible_character_inside_is_kept() -> None:
+    result = extract_posting(ld_page(json.dumps(posting(description=f"a{ZWSP}b"))))
+    assert result is not None
+    assert result.description == f"a{ZWSP}b"
 
 
 @pytest.mark.parametrize("markup", [OBJECT_PAGE, GRAPH_PAGE, MICRODATA_PAGE])
@@ -1061,6 +1187,61 @@ def test_polite_unparseable_url_raises_invalid_url() -> None:
         client.get("http://example.com:abc/jobs/1")
 
 
+BAD_LINKS = [
+    "https://xn--ls8h.la/jobs/1",
+    "https://xn--/x",
+    "http://[::1",
+    "",
+    "not a url",
+    "https://exa mple.com/",
+]
+
+
+@pytest.mark.parametrize("url", BAD_LINKS)
+def test_host_of_never_raises_on_a_bad_link(url: str) -> None:
+    assert isinstance(pagefetch._host_of(url), str)
+
+
+@pytest.mark.parametrize("url", BAD_LINKS)
+def test_polite_a_bad_link_only_raises_invalid_url_and_then_sends_nothing(url: str) -> None:
+    site = Site()
+    client, _ = polite(site)
+    refused = 0
+    for call in (client.get, client.disallowed):
+        try:
+            call(url)
+        except httpx.InvalidURL:
+            refused += 1
+    if refused == 2:
+        assert site.requests == []
+
+
+@pytest.mark.parametrize("url", [link for link in BAD_LINKS if link != "https://exa mple.com/"])
+def test_polite_a_link_without_a_usable_host_is_refused_before_anything_is_sent(url: str) -> None:
+    site = Site()
+    client, _ = polite(site)
+    for call in (client.get, client.disallowed):
+        with pytest.raises(httpx.InvalidURL):
+            call(url)
+    assert site.requests == []
+
+
+def test_polite_a_host_that_cannot_be_decoded_raises_invalid_url() -> None:
+    client, _ = polite(Site())
+    with pytest.raises(httpx.InvalidURL):
+        client.get("https://xn--ls8h.la/jobs/1")
+    with pytest.raises(httpx.InvalidURL):
+        client.disallowed("https://xn--ls8h.la/jobs/1")
+
+
+def test_polite_a_redirect_to_a_host_that_cannot_be_decoded_is_a_remote_protocol_error() -> None:
+    site = Site(pages={A_PAGE: redirect("https://xn--ls8h.la/jobs/1")})
+    client, _ = polite(site)
+    with pytest.raises(httpx.RemoteProtocolError):
+        client.get(A_PAGE)
+    assert site.urls() == ["https://a.example.com/robots.txt", A_PAGE]
+
+
 # --- fill_missing ---
 
 A1 = "https://a.example.com/jobs/1"
@@ -1485,6 +1666,30 @@ def test_fill_a_strange_link_is_an_error_and_the_next_job_still_runs(store: Stor
     assert stored(store, "j2").content_status == "error"
     assert stored(store, "j2").content_note == "InvalidURL"
     assert stored(store, "j3").description == "Weld parts"
+
+
+def test_fill_bad_links_are_errors_and_the_good_job_still_gets_its_content(store: Store) -> None:
+    bad_jobs = [listed(f"bad{n}", url) for n, url in enumerate(BAD_LINKS)]
+    seed(store, *bad_jobs, listed("j1", A1))
+    site = Site(pages={A1: page_with("Build robots")})
+    run(store, site)
+    assert stored(store, "j1").description == "Build robots"
+    assert stored(store, "j1").content_status == "ok"
+    for job in bad_jobs:
+        if not job.url.startswith(("http://", "https://")):
+            expected = {""}  # 不是 http 開頭，整個被略過
+        elif " " in job.url:
+            expected = {"error", "no_data"}  # httpx 當它是合法連結，假網站回了沒有內文的頁面
+        else:
+            expected = {"error"}
+        assert stored(store, job.id).content_status in expected, job.url
+
+
+def test_fill_a_host_that_cannot_be_decoded_is_an_error_note_invalid_url(store: Store) -> None:
+    seed(store, listed("j1", "https://xn--ls8h.la/jobs/1"), listed("j2", A1))
+    summary = run(store, Site(pages={A1: page_with("Build robots")}))
+    assert summary == FillSummary(tried=2, ok=1, error=1)
+    assert stored(store, "j1").content_note == "InvalidURL"
 
 
 def test_fill_ignores_links_that_are_not_http(store: Store) -> None:
@@ -2230,6 +2435,33 @@ def test_fill_failure_while_preparing_the_stored_job_is_an_error_and_the_batch_c
     assert (job.content_status, job.content_note) == ("error", "內容存不下來：RuntimeError")
     assert job.description == ""
     assert stored(store, "j3").description == "Weld parts"
+
+
+def test_apply_content_turns_page_content_into_a_storable_job() -> None:
+    job = listed("j1", A1)
+    updated = apply_content(job, PageContent(description="Build robots", posted_at="2026-12-01"))
+    assert (updated.description, updated.posted_at) == ("Build robots", "2026-12-01")
+    assert (updated.content_status, updated.content_note) == ("ok", "")
+    assert (updated.id, updated.title, updated.url) == ("j1", job.title, A1)
+
+
+def test_apply_content_writes_a_status_dict_as_is() -> None:
+    outcome = {"content_status": "no_data", "content_note": "頁面沒有結構化的職缺內文"}
+    updated = apply_content(listed("j1", A1), outcome)
+    assert (updated.content_status, updated.content_note) == (
+        "no_data",
+        "頁面沒有結構化的職缺內文",
+    )
+    assert updated.description == ""
+
+
+def test_apply_content_content_that_cannot_be_stored_is_an_error_on_that_job_only() -> None:
+    job = listed("j1", A1)
+    updated = apply_content(job, {"description": "Build \ud800 robots", "content_status": "ok"})
+    assert updated.content_status == "error"
+    assert updated.content_note.startswith("內容存不下來：")
+    assert updated.description == ""
+    assert updated.id == "j1"
 
 
 # --- JSON 回應不做擋人片語與標題比對 ---

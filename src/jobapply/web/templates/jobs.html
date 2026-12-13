@@ -1,5 +1,17 @@
 {% extends "base.html" %}
 {% block content %}
+{% macro paste_form(job, summary) %}
+{% set mine = form.paste_id == job.id %}
+<details class="text-xs font-normal mt-1" {{ 'open' if mine }}>
+  <summary class="cursor-pointer link">{{ summary }}</summary>
+  <form class="mt-1" method="post" action="/jobs/content">
+    <input type="hidden" name="job_id" value="{{ job.id }}">
+    <input type="hidden" name="next" value="{{ here }}">
+    <textarea class="textarea textarea-sm w-full font-mono" name="text" rows="5" aria-label="貼上 {{ job.title }} 的職缺內文">{{ form.paste_text if mine }}</textarea>
+    <button class="btn btn-outline btn-xs whitespace-nowrap mt-1" type="submit">存內文</button>
+  </form>
+</details>
+{% endmacro %}
 <h1>步驟二：職缺</h1>
 {% if not has_resume %}
 <div class="banner warn">還沒有公版履歷。<a href="/resume">先到步驟一儲存履歷</a>，才能針對職缺修改。</div>
@@ -111,7 +123,11 @@
       <td class="wrap-anywhere font-medium">
         <div>{{ job.title }}</div>
         {% if not job.description %}
-        <div class="text-xs font-normal text-base-content/65">{{ {"blocked": "內文被網站擋下", "no_data": "讀不到內文", "error": "讀不到內文"}.get(job.content_status, "還沒有內文") }}</div>
+        <div class="text-xs font-normal text-base-content/65">{{ {"blocked": "內文被網站擋下", "no_data": "讀不到內文", "error": "讀不到內文"}.get(job.content_status, "還沒有內文") }}{% if job.content_note %}：{{ job.content_note }}{% endif %}</div>
+        {{ paste_form(job, "自己貼內文") }}
+        {% elif job.content_note in correctable %}
+        <div class="text-xs font-normal text-base-content/65">內文：{{ job.content_note }}</div>
+        {{ paste_form(job, "內文不對？改貼") }}
         {% endif %}
       </td>
       <td class="wrap-anywhere">{{ job.location or "—" }}</td>
@@ -128,6 +144,12 @@
           <form method="post" action="/applications" data-busy-text="處理中，大約需要十到三十秒…">
             <input type="hidden" name="job_id" value="{{ job.id }}">
             <button class="btn btn-primary btn-xs whitespace-nowrap" type="submit">針對這則改履歷</button>
+          </form>
+          {% elif job.url.startswith(("http://", "https://")) %}
+          <form method="post" action="/jobs/read" data-busy-text="視窗已開啟：內文出現後會自動讀取。遇到檢查請在那個視窗裡完成，最多等約三分半…">
+            <input type="hidden" name="job_id" value="{{ job.id }}">
+            <input type="hidden" name="next" value="{{ here }}">
+            <button class="btn btn-outline btn-xs whitespace-nowrap" type="submit">開頁面讀內文</button>
           </form>
           {% endif %}
         </div>

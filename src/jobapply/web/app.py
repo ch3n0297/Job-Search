@@ -12,7 +12,7 @@ from collections.abc import Callable
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Annotated, Any, Literal
-from urllib.parse import urlencode
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 from fastapi import FastAPI, File, Form, Request, UploadFile
 from fastapi.exceptions import RequestValidationError
@@ -26,12 +26,24 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from jobapply import companies as company_list
 from jobapply import fill as fill_mod
-from jobapply import guard, jobs, match, outline, pipeline, render, resume_import, tailor
+from jobapply import (
+    guard,
+    jobs,
+    match,
+    outline,
+    pagefetch,
+    pageread,
+    pipeline,
+    render,
+    resume_import,
+    tailor,
+)
 from jobapply.companies import Fetcher
 from jobapply.discover import Lister
 from jobapply.fill import FillReport, Profile
 from jobapply.llm import LLM, LLMError
 from jobapply.models import Application, Company, Edit, Job, Pending, RunState
+from jobapply.pagefetch import PageContent
 from jobapply.resume_md import facts_text, parse
 from jobapply.store import Store
 from jobapply.web.worddiff import word_diff
@@ -58,6 +70,10 @@ _PROGRESS = {
     "filled": "申請表已填好",
     "submitted": "已投遞",
 }
+_MAX_PASTE_CHARS = 200_000
+_FROM_PAGE = "從頁面讀到"  # 內文是瀏覽器讀到的（可能讀錯，所以允許改貼）
+_PASTED = "自己貼的"
+_CORRECTABLE = (_FROM_PAGE, _PASTED)
 _BIG_STEPS = (3, 4, 5)
 _STEP_LABELS = ["公版履歷", "職缺", "確認修改", "產生 PDF", "填申請表"]
 _NEED_RESUME = "請先在步驟一存好公版履歷"
@@ -68,6 +84,7 @@ _HARD_VIOLATION = "這條修改加進了你履歷裡沒有的內容，不能接�
 PdfRenderer = Callable[[str, Path], Path]
 Filler = Callable[[str, Profile, str | None], FillReport]
 Spawn = Callable[[Callable[[], None]], None]
+Reader = Callable[[str], PageContent | dict[str, Any]]
 
 
 class UserError(Exception):
@@ -90,6 +107,10 @@ def wait_until_closed(page: Any) -> None:
 
 def default_filler(url: str, profile: Profile, pdf_path: str | None) -> FillReport:
     return fill_mod.fill(url, profile, pdf_path, headless=False, on_ready=wait_until_closed)
+
+
+def default_reader(url: str) -> PageContent | dict[str, Any]:
+    return pageread.read_page(url)
 
 
 def spawn_thread(task: Callable[[], None]) -> None:
@@ -354,6 +375,61 @@ def _safe_next(target: str) -> str:
     return target if target.startswith("/") and not target.startswith("//") else "/"
 
 
+def _list_path(target: str) -> str:
+    """要回到的清單頁：本站路徑，而且是 /jobs 或 /jobs?…；其他一律當作 /jobs。"""
+    safe = _safe_next(target)
+    return safe if safe == "/jobs" or safe.startswith("/jobs?") else "/jobs"
+
+
+def _list_options(path: str) -> dict[str, Any]:
+    """清單頁網址（/jobs?…）上的篩選與頁碼，轉成 jobs_page 的參數。"""
+    query = {key: values[0] for key, values in parse_qs(urlsplit(path).query).items()}
+    return {
+        "q": query.get("q", ""),
+        "company": query.get("company", ""),
+        "sponsorship": query.get("sponsorship", ""),
+        "remote": query.get("remote") == "1",
+        "level": query.get("level", ""),
+        "region": query.get("region", ""),
+        "page": _page_number(query.get("page", "")),
+    }
+
+
+def _read_failed(reason: str) -> dict[str, str]:
+    return {"content_status": "error", "content_note": f"頁面讀取失敗：{reason}"}
+
+
+def _reader_answer(answer: object) -> PageContent | dict[str, Any]:
+    """邊界：reader 只准回 PageContent，或剛好兩個鍵（content_status、content_note）的 dict，
+    狀態是 no_data 或 error、備註是字串。其他的（多了 id、description 的 dict 等）一律當出錯。"""
+    if isinstance(answer, PageContent):
+        return answer
+    if (
+        isinstance(answer, dict)
+        and set(answer) == {"content_status", "content_note"}
+        and answer["content_status"] in ("no_data", "error")
+        and isinstance(answer["content_note"], str)
+    ):
+        return dict(answer)
+    return _read_failed("回傳的形狀不對")
+
+
+def _without_old_derived(job: Job) -> Job:
+    """改貼之前，把從舊內文推出來的欄位清掉，讓新內文重算：薪資一律清空；簽證贊助只在
+    它正好等於舊內文推出來的值時才設回 unknown（否則是清單給的，保留）。"""
+    if not job.description:
+        return job
+    cleared: dict[str, Any] = {"salary_min": None, "salary_max": None, "salary_text": ""}
+    if job.sponsorship == jobs.detect_sponsorship(job.description):
+        cleared["sponsorship"] = "unknown"
+    return job.model_copy(update=cleared)
+
+
+def _refuse(message: str, next_path: str, status: int = 400, **extra: Any) -> UserError:
+    """讀內文、貼內文被拒絕：錯誤頁要重畫她原本在看的那一頁清單。"""
+    return UserError(message, status, here=_list_path(next_path), **extra)
+
+
 def create_app(
     store: Store,
     llm: LLM,
@@ -366,11 +442,14 @@ def create_app(
     spawn: Spawn = spawn_thread,
     seed: list[Company] | None = None,
     lister: Lister | None = None,
+    reader: Reader | None = None,
 ) -> FastAPI:
     store.seed_companies(company_list.load_seed() if seed is None else seed)
     run_filler = filler or default_filler
     screener = screen_llm or llm
     run_lock = threading.Lock()
+    read_lock = threading.Lock()
+    run_reader = reader or default_reader
     interrupted = pipeline.load_state(store)
     if interrupted.status == "running":  # 上次程式被關掉，這一輪不會再有人收尾
         failed = interrupted.model_copy(
@@ -584,7 +663,10 @@ def create_app(
             kept = {key: value for key, value in filters.items() if value}
             return "/jobs?" + urlencode(kept | {"page": number} | changes)
 
+        here_query = {key: value for key, value in filters.items() if value}
+        here_query |= {"page": page} if page > 1 else {}
         context = freshness() | {
+            "here": "/jobs?" + urlencode(here_query) if here_query else "/jobs",
             "error": error,
             "fetch_result": fetch_result,
             "form": defaults | previous | (form or {}),
@@ -601,6 +683,7 @@ def create_app(
             "next_href": page_href(page + 1) if page < pages else None,
             "company_count": len(store.list_companies(enabled_only=True)),
             "has_resume": store.get_resume() is not None,
+            "correctable": _CORRECTABLE,
         }
         return show(request, "jobs.html", 2, context, status)
 
@@ -667,7 +750,8 @@ def create_app(
             kept = {key: extra.pop(key, "") for key in ("q", "only")}
             return companies_page(request, **kept, form=extra, error=message, status=status)
         if path.startswith("/jobs") or path == "/applications":
-            return jobs_page(request, form=extra, error=message, status=status)
+            options = _list_options(extra.pop("here", "/jobs"))
+            return jobs_page(request, form=extra, error=message, status=status, **options)
         item = store.get_application(found[1]) if found else None
         if item is not None:
             step = _error_step(path)
@@ -953,6 +1037,60 @@ def create_app(
             raise UserError(str(exc), **fields) from exc
         store.upsert_jobs([job])
         return redirect("/jobs")
+
+    def read_outcome(url: str) -> PageContent | dict[str, Any]:
+        try:
+            return _reader_answer(run_reader(url))
+        except Exception as exc:  # 邊界：讀頁面出任何錯，都只算這一則讀不到
+            return _read_failed(type(exc).__name__)
+
+    def marked(job: Job, note: str) -> Job:
+        """存成功（ok）的內文，備註記來源，之後她才知道要不要更正。"""
+        return job.model_copy(update={"content_note": note}) if job.content_status == "ok" else job
+
+    @app.post("/jobs/read")
+    def job_read(job_id: Annotated[str, Form()], next: Annotated[str, Form()] = "/") -> Response:
+        job = store.get_job(job_id)
+        if job is None:
+            raise _refuse("找不到這則職缺", next, 404)
+        if job.description:
+            return redirect(_safe_next(next))
+        if not job.url.startswith(("http://", "https://")):
+            raise _refuse("這則職缺沒有可以開的連結，請自己貼內文", next)
+        if not read_lock.acquire(blocking=False):
+            raise _refuse("已經有一個讀內文的視窗開著，等它結束或把它關掉再試", next, 409)
+        try:
+            outcome = read_outcome(job.url)
+        finally:
+            read_lock.release()
+        latest = store.get_job(job_id)  # 等頁面的這段時間，別處可能已經更新過
+        if latest is not None and not latest.description:
+            updated = pagefetch.apply_content(latest, outcome)
+            store.upsert_jobs([marked(updated, _FROM_PAGE)])
+        return redirect(_safe_next(next))
+
+    @app.post("/jobs/content")
+    def job_content(
+        job_id: Annotated[str, Form()],
+        text: Annotated[str, Form()] = "",
+        next: Annotated[str, Form()] = "/",
+    ) -> Response:
+        job = store.get_job(job_id)
+        if job is None:
+            raise _refuse("找不到這則職缺", next, 404)
+        if job.description and job.content_note not in _CORRECTABLE:
+            raise _refuse("這則職缺已經有內文了", next)
+        kept = {"paste_id": job_id, "paste_text": text}  # 讓她改完再送，不用重貼
+        body = text.strip()
+        if not pagefetch.has_visible_text(body):
+            raise _refuse("內文是空的", next, **kept)
+        if len(body) > _MAX_PASTE_CHARS:
+            raise _refuse("內文太長了，請只貼職缺說明的部分", next, **kept)
+        updated = pagefetch.apply_content(_without_old_derived(job), PageContent(description=body))
+        if updated.content_status != "ok":
+            raise _refuse("這段內文存不下來，請只貼職缺說明的文字", next, **kept)
+        store.upsert_jobs([marked(updated, _PASTED)])
+        return redirect(_safe_next(next))
 
     def run_settings() -> dict[str, Any]:
         chosen = load_last_fetch() or _FETCH_DEFAULTS

@@ -1,12 +1,14 @@
 import contextlib
+import inspect
 import itertools
 import json
 import re
+import threading
 from collections.abc import Callable, Iterator
 from datetime import datetime
 from html import unescape
 from pathlib import Path
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, urljoin, urlparse, urlsplit
 
 import httpx
 import pytest
@@ -16,7 +18,7 @@ from pypdf import PdfWriter
 
 from jobapply import fill as fill_mod
 from jobapply import jobs as job_rules
-from jobapply import pipeline, resume_import
+from jobapply import pageread, pipeline, resume_import
 from jobapply.discover import Listing, to_job
 from jobapply.fill import FillAction, FillReport, Profile
 from jobapply.jobs import JobSourceError
@@ -24,6 +26,7 @@ from jobapply.llm import FakeLLM, LLMError, demo_llm
 from jobapply.match import RatingBatch
 from jobapply.models import Application, Company, Edit, Job, MatchScore, ResumeOutline, RunState
 from jobapply.outline import ResumeFacts
+from jobapply.pagefetch import PageContent
 from jobapply.store import Store
 from jobapply.tailor import Proposal, StructureError
 from jobapply.web import app as web_app
@@ -205,10 +208,10 @@ def test_job_without_content_has_no_tailor_button_but_keeps_the_link(
     (bare_row,) = [row for row in rows if "Listed Only Engineer" in row]
     (full_row,) = [row for row in rows if "Engineer With Content" in row]
     assert "還沒有內文" in bare_row
-    assert 'name="job_id"' not in bare_row
+    assert 'action="/applications"' not in bare_row
     assert 'href="https://acme.wd1.myworkdayjobs.com' in bare_row
     assert "還沒有內文" not in full_row
-    assert 'name="job_id"' in full_row
+    assert 'action="/applications"' in full_row
 
 
 def make_job_with_content() -> Job:
@@ -2497,6 +2500,760 @@ def test_default_filler_opens_a_visible_browser_and_waits(monkeypatch: pytest.Mo
     assert seen["headless"] is False
     assert seen["on_ready"] is web_app.wait_until_closed
     assert seen["pdf_path"] == "a.pdf"
+
+
+# ---- 清單頁：開頁面讀內文、自己貼內文 ----
+
+READ_URL = "https://example.com/acme/robotics"
+PAGE_TEXT = "Build robots with Python and ROS"
+TOO_LONG = 200_001
+
+
+def bare_job(job_id: str = "greenhouse:acme:1", **fields) -> Job:
+    base = {
+        "id": job_id,
+        "source": "greenhouse",
+        "company": "Acme Robotics",
+        "title": "Robotics Engineer",
+        "location": "Irvine, CA",
+        "url": READ_URL,
+        "description": "",
+    }
+    return Job(**(base | fields))
+
+
+class StubReader:
+    """假的 reader：記下被叫了幾次；有 error 就丟出去，否則回 result。"""
+
+    def __init__(
+        self, result: PageContent | dict | None = None, error: Exception | None = None
+    ) -> None:
+        self.result = result if result is not None else PageContent(description=PAGE_TEXT)
+        self.error = error
+        self.urls: list[str] = []
+
+    def __call__(self, url: str) -> PageContent | dict:
+        self.urls.append(url)
+        if self.error:
+            raise self.error
+        return self.result
+
+
+def reading_client(store: Store, tmp_path: Path, rec: Recorder, reader) -> TestClient:
+    return make_client(store, tmp_path, rec, reader=reader)
+
+
+def post_read(client: TestClient, job_id: str, next_path: str = "/jobs", follow: bool = False):
+    data = {"job_id": job_id, "next": next_path}
+    return client.post("/jobs/read", data=data, follow_redirects=follow)
+
+
+def post_content(client: TestClient, job_id: str, text: str, next_path: str = "/jobs"):
+    data = {"job_id": job_id, "text": text, "next": next_path}
+    return client.post("/jobs/content", data=data, follow_redirects=False)
+
+
+def test_default_reader_opens_a_visible_browser(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: list[tuple[tuple, dict]] = []
+    answer = PageContent(description=PAGE_TEXT)
+
+    def fake_read(*args, **kwargs):
+        seen.append((args, kwargs))
+        return answer
+
+    monkeypatch.setattr(pageread, "read_page", fake_read)
+    assert web_app.default_reader(READ_URL) == answer
+    assert seen == [((READ_URL,), {})]
+
+
+def test_reading_a_page_stores_the_content_and_goes_back_to_the_list(
+    store: Store, tmp_path: Path, rec: Recorder
+) -> None:
+    store.upsert_jobs([bare_job()])
+    reader = StubReader()
+    client = reading_client(store, tmp_path, rec, reader)
+
+    response = post_read(client, "greenhouse:acme:1", "/jobs?region=oc&page=2")
+
+    assert location(response) == "/jobs?region=oc&page=2"
+    assert reader.urls == [READ_URL]
+    saved = store.get_job("greenhouse:acme:1")
+    assert saved.description == PAGE_TEXT
+    assert saved.content_status == "ok"
+    assert saved.content_note == "從頁面讀到"
+
+
+def test_a_page_that_gave_nothing_is_recorded_as_such(
+    store: Store, tmp_path: Path, rec: Recorder
+) -> None:
+    store.upsert_jobs([bare_job()])
+    nothing = {"content_status": "no_data", "content_note": "視窗關掉了，還沒讀到內文"}
+    client = reading_client(store, tmp_path, rec, StubReader(nothing))
+
+    assert post_read(client, "greenhouse:acme:1").status_code == 303
+
+    saved = store.get_job("greenhouse:acme:1")
+    assert (saved.description, saved.content_status) == ("", "no_data")
+    assert saved.content_note == "視窗關掉了，還沒讀到內文"
+
+
+def test_reading_an_unknown_job_is_a_404(store: Store, tmp_path: Path, rec: Recorder) -> None:
+    reader = StubReader()
+    client = reading_client(store, tmp_path, rec, reader)
+
+    response = post_read(client, "nobody", follow=True)
+
+    assert response.status_code == 404
+    assert "找不到這則職缺" in response.text
+    assert reader.urls == []
+
+
+def test_a_job_that_already_has_content_does_not_open_a_window(
+    store: Store, tmp_path: Path, rec: Recorder
+) -> None:
+    store.upsert_jobs([bare_job(description="Already here")])
+    reader = StubReader()
+    client = reading_client(store, tmp_path, rec, reader)
+
+    response = post_read(client, "greenhouse:acme:1", "/jobs?level=all")
+
+    assert location(response) == "/jobs?level=all"
+    assert reader.urls == []
+    assert store.get_job("greenhouse:acme:1").description == "Already here"
+
+
+@pytest.mark.parametrize("url", ["", "ftp://example.com/1", "javascript:alert(1)", "example.com"])
+def test_a_job_without_an_openable_link_asks_for_a_paste(
+    store: Store, tmp_path: Path, rec: Recorder, url: str
+) -> None:
+    store.upsert_jobs([bare_job(url=url)])
+    reader = StubReader()
+    client = reading_client(store, tmp_path, rec, reader)
+
+    response = post_read(client, "greenhouse:acme:1")
+
+    assert response.status_code == 400
+    assert "這則職缺沒有可以開的連結，請自己貼內文" in response.text
+    assert reader.urls == []
+
+
+def test_a_reader_that_throws_becomes_an_error_on_that_job(
+    store: Store, tmp_path: Path, rec: Recorder
+) -> None:
+    store.upsert_jobs([bare_job()])
+    client = reading_client(store, tmp_path, rec, StubReader(error=RuntimeError("boom")))
+
+    response = post_read(client, "greenhouse:acme:1")
+
+    assert location(response) == "/jobs"
+    saved = store.get_job("greenhouse:acme:1")
+    assert saved.content_status == "error"
+    assert saved.content_note == "頁面讀取失敗：RuntimeError"
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        PageContent(description="$" + "9" * 400 + " - $" + "9" * 400),
+        PageContent(description="\ud800"),
+    ],
+    ids=["salary-range", "lone-surrogate"],
+)
+def test_hostile_content_from_the_reader_is_stored_as_an_error(
+    store: Store, tmp_path: Path, rec: Recorder, content: PageContent
+) -> None:
+    store.upsert_jobs([bare_job()])
+    client = reading_client(store, tmp_path, rec, StubReader(content))
+
+    response = post_read(client, "greenhouse:acme:1")
+
+    assert location(response) == "/jobs"
+    saved = store.get_job("greenhouse:acme:1")
+    assert saved.description == ""
+    assert saved.content_status == "error"
+
+
+def test_the_window_lock_allows_one_reader_at_a_time(
+    store: Store, tmp_path: Path, rec: Recorder
+) -> None:
+    store.upsert_jobs([bare_job("a:1"), bare_job("a:2")])
+    entered, release = threading.Event(), threading.Event()
+    urls: list[str] = []
+
+    def slow(url: str) -> PageContent:
+        urls.append(url)
+        entered.set()
+        release.wait(10)
+        return PageContent(description=PAGE_TEXT)
+
+    client = reading_client(store, tmp_path, rec, slow)
+    first: dict[str, object] = {}
+
+    def run_first() -> None:
+        first["response"] = post_read(client, "a:1")
+
+    worker = threading.Thread(target=run_first)
+    worker.start()
+    try:
+        assert entered.wait(5), "第一個 reader 沒有被叫到"
+        second = post_read(client, "a:2")
+        assert second.status_code == 409
+        assert "已經有一個讀內文的視窗開著，等它結束或把它關掉再試" in second.text
+        assert len(urls) == 1
+    finally:
+        release.set()
+        worker.join(10)
+    assert first["response"].status_code == 303
+    assert store.get_job("a:2").description == ""
+
+
+def test_the_lock_is_released_after_a_failed_read(
+    store: Store, tmp_path: Path, rec: Recorder
+) -> None:
+    store.upsert_jobs([bare_job("a:1"), bare_job("a:2")])
+    outcomes = [RuntimeError("boom"), PageContent(description=PAGE_TEXT)]
+
+    def reader(url: str) -> PageContent:
+        outcome = outcomes.pop(0)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+    client = reading_client(store, tmp_path, rec, reader)
+
+    assert post_read(client, "a:1").status_code == 303
+    assert post_read(client, "a:2").status_code == 303
+    assert store.get_job("a:2").description == PAGE_TEXT
+
+
+class Aborted(BaseException):
+    """不是 Exception 的中斷（像 KeyboardInterrupt）：路由的 except 接不住，只剩 finally。"""
+
+
+def test_the_lock_is_released_even_when_the_reader_is_aborted(
+    store: Store, tmp_path: Path, rec: Recorder
+) -> None:
+    store.upsert_jobs([bare_job("a:1"), bare_job("a:2")])
+    outcomes: list[BaseException | PageContent] = [Aborted(), PageContent(description=PAGE_TEXT)]
+
+    def reader(url: str) -> PageContent:
+        outcome = outcomes.pop(0)
+        if isinstance(outcome, BaseException):
+            raise outcome
+        return outcome
+
+    client = reading_client(store, tmp_path, rec, reader)
+
+    with pytest.raises(Aborted):
+        post_read(client, "a:1")
+    second = post_read(client, "a:2")
+
+    assert second.status_code == 303
+    assert store.get_job("a:2").description == PAGE_TEXT
+
+
+def test_content_saved_while_the_window_was_open_is_not_overwritten(
+    store: Store, tmp_path: Path, rec: Recorder
+) -> None:
+    job = bare_job()
+    store.upsert_jobs([job])
+
+    def reader(url: str) -> PageContent:
+        store.upsert_jobs([job.model_copy(update={"description": "Pasted meanwhile"})])
+        return PageContent(description=PAGE_TEXT)
+
+    client = reading_client(store, tmp_path, rec, reader)
+
+    assert post_read(client, job.id).status_code == 303
+    assert store.get_job(job.id).description == "Pasted meanwhile"
+
+
+@pytest.mark.parametrize("target", ["//evil.example.com", "https://evil.example.com", "jobs"])
+def test_read_and_paste_only_go_back_to_this_site(
+    store: Store, tmp_path: Path, rec: Recorder, target: str
+) -> None:
+    store.upsert_jobs([bare_job("a:1"), bare_job("a:2")])
+    client = reading_client(store, tmp_path, rec, StubReader())
+
+    assert location(post_read(client, "a:1", target)) == "/"
+    assert location(post_content(client, "a:2", PAGE_TEXT, target)) == "/"
+
+
+def test_pasted_content_is_stored_trimmed(store: Store, tmp_path: Path, rec: Recorder) -> None:
+    store.upsert_jobs([bare_job()])
+    client = reading_client(store, tmp_path, rec, StubReader())
+
+    response = post_content(client, "greenhouse:acme:1", f"  {PAGE_TEXT}\n\n", "/jobs?level=all")
+
+    assert location(response) == "/jobs?level=all"
+    saved = store.get_job("greenhouse:acme:1")
+    assert saved.description == PAGE_TEXT
+    assert saved.content_status == "ok"
+    assert saved.content_note == "自己貼的"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "",
+        "   \n\t ",
+        "\N{ZERO WIDTH SPACE}",
+        "\N{ZERO WIDTH SPACE}\N{ZERO WIDTH SPACE}\n\N{WORD JOINER}",
+        "\N{ZERO WIDTH NO-BREAK SPACE}",
+        "\N{NO-BREAK SPACE}\N{IDEOGRAPHIC SPACE}",
+    ],
+)
+def test_pasted_content_with_nothing_visible_is_refused(
+    store: Store, tmp_path: Path, rec: Recorder, text: str
+) -> None:
+    store.upsert_jobs([bare_job()])
+    client = reading_client(store, tmp_path, rec, StubReader())
+
+    response = client.post(
+        "/jobs/content", data={"job_id": "greenhouse:acme:1", "text": text, "next": "/jobs"}
+    )
+
+    assert response.status_code == 400
+    assert "內文是空的" in response.text
+    assert store.get_job("greenhouse:acme:1").description == ""
+
+
+def test_an_invisible_character_between_visible_ones_is_kept(
+    store: Store, tmp_path: Path, rec: Recorder
+) -> None:
+    store.upsert_jobs([bare_job()])
+    client = reading_client(store, tmp_path, rec, StubReader())
+
+    text = "a\N{ZERO WIDTH SPACE}b"
+
+    assert post_content(client, "greenhouse:acme:1", text).status_code == 303
+    assert store.get_job("greenhouse:acme:1").description == text
+
+
+def test_pasted_content_has_a_size_limit(store: Store, tmp_path: Path, rec: Recorder) -> None:
+    store.upsert_jobs([bare_job("a:1"), bare_job("a:2")])
+    client = reading_client(store, tmp_path, rec, StubReader())
+
+    allowed = post_content(client, "a:1", "x" * (TOO_LONG - 1))
+    refused = client.post(
+        "/jobs/content", data={"job_id": "a:2", "text": "x" * TOO_LONG, "next": "/jobs"}
+    )
+
+    assert allowed.status_code == 303
+    assert len(store.get_job("a:1").description) == TOO_LONG - 1
+    assert refused.status_code == 400
+    assert "內文太長了，請只貼職缺說明的部分" in refused.text
+    assert store.get_job("a:2").description == ""
+
+
+def test_pasting_into_a_job_that_has_company_content_or_does_not_exist_is_refused(
+    store: Store, tmp_path: Path, rec: Recorder
+) -> None:
+    store.upsert_jobs([bare_job(description="Already here", content_status="ok")])
+    client = reading_client(store, tmp_path, rec, StubReader())
+
+    has_content = post_content(client, "greenhouse:acme:1", "New text")
+    unknown = post_content(client, "nobody", "New text")
+
+    assert has_content.status_code == 400
+    assert "這則職缺已經有內文了" in has_content.text
+    assert store.get_job("greenhouse:acme:1").description == "Already here"
+    assert unknown.status_code == 404
+    assert "找不到這則職缺" in unknown.text
+
+
+@pytest.mark.parametrize("source", ["從頁面讀到", "自己貼的"])
+def test_content_marked_as_read_or_pasted_can_be_replaced_by_a_paste(
+    store: Store, tmp_path: Path, rec: Recorder, source: str
+) -> None:
+    store.upsert_jobs(
+        [bare_job(description="Wrong posting", content_status="ok", content_note=source)]
+    )
+    client = reading_client(store, tmp_path, rec, StubReader())
+
+    response = post_content(client, "greenhouse:acme:1", "  The right posting\n")
+
+    assert response.status_code == 303
+    saved = store.get_job("greenhouse:acme:1")
+    assert (saved.description, saved.content_note) == ("The right posting", "自己貼的")
+
+
+def test_content_from_the_company_system_cannot_be_replaced_by_a_paste(
+    store: Store, tmp_path: Path, rec: Recorder
+) -> None:
+    store.upsert_jobs([bare_job(description="From the ATS", content_status="", content_note="")])
+    client = reading_client(store, tmp_path, rec, StubReader())
+
+    response = post_content(client, "greenhouse:acme:1", "Something else")
+
+    assert response.status_code == 400
+    assert store.get_job("greenhouse:acme:1").description == "From the ATS"
+
+
+def test_reading_never_opens_a_window_for_a_job_with_marked_content(
+    store: Store, tmp_path: Path, rec: Recorder
+) -> None:
+    job = bare_job(description="Wrong", content_status="ok", content_note="從頁面讀到")
+    store.upsert_jobs([job])
+    reader = StubReader()
+    client = reading_client(store, tmp_path, rec, reader)
+
+    assert post_read(client, job.id).status_code == 303
+    assert reader.urls == []
+    assert store.get_job(job.id).description == "Wrong"
+
+
+def test_content_that_cannot_be_stored_is_refused_and_the_text_is_kept(
+    store: Store, tmp_path: Path, rec: Recorder
+) -> None:
+    store.upsert_jobs([bare_job()])
+    client = reading_client(store, tmp_path, rec, StubReader())
+    salary = "$" + "9" * 400 + " - $" + "9" * 400
+
+    response = post_content(client, "greenhouse:acme:1", salary)
+
+    assert response.status_code == 400
+    assert "這段內文存不下來，請只貼職缺說明的文字" in response.text
+    saved = store.get_job("greenhouse:acme:1")
+    assert (saved.description, saved.content_status) == ("", "")
+    assert re.search(r"<details[^>]*\bopen\b", response.text)
+    kept = r'<textarea[^>]*name="text"[^>]*>\s*\$9{400} - \$9{400}\s*</textarea>'
+    assert re.search(kept, response.text)
+
+
+LONG_TEXT = " ".join(["Own the control software for our warehouse fleet."] * 5)
+
+
+def read_then_paste(
+    store: Store, tmp_path: Path, rec: Recorder, read_text: str, pasted: str
+) -> Job:
+    """先由瀏覽器讀進一段內文，再被她改貼成另一段；回傳改貼後存下來的職缺。"""
+    store.upsert_jobs([bare_job()])
+    reader = StubReader(PageContent(description=read_text))
+    client = reading_client(store, tmp_path, rec, reader)
+    assert post_read(client, "greenhouse:acme:1").status_code == 303
+    assert store.get_job("greenhouse:acme:1").content_note == "從頁面讀到"
+    assert post_content(client, "greenhouse:acme:1", pasted).status_code == 303
+    saved = store.get_job("greenhouse:acme:1")
+    assert saved is not None
+    return saved
+
+
+def test_pasting_over_read_content_redoes_the_sponsorship_and_clears_the_old_salary(
+    store: Store, tmp_path: Path, rec: Recorder
+) -> None:
+    old = f"We are unable to sponsor visas. {LONG_TEXT} Pay: $120,000 - $150,000."
+    store.upsert_jobs([bare_job()])
+    client = reading_client(store, tmp_path, rec, StubReader(PageContent(description=old)))
+    post_read(client, "greenhouse:acme:1")
+    before = store.get_job("greenhouse:acme:1")
+    assert (before.sponsorship, before.salary_min, before.salary_max) == ("no", 120000, 150000)
+
+    post_content(client, "greenhouse:acme:1", "We sponsor H-1B visas.")
+
+    saved = store.get_job("greenhouse:acme:1")
+    assert saved.sponsorship == "yes"
+    assert (saved.salary_min, saved.salary_max, saved.salary_text) == (None, None, "")
+
+
+def test_pasting_text_whose_salary_is_unusable_still_clears_the_old_salary(
+    store: Store, tmp_path: Path, rec: Recorder
+) -> None:
+    old = f"{LONG_TEXT} Pay: $120,000 - $150,000."
+
+    saved = read_then_paste(store, tmp_path, rec, old, "Pay: $200,000 - $100,000.")
+
+    assert (saved.salary_min, saved.salary_max, saved.salary_text) == (None, None, "")
+
+
+def test_pasting_keeps_a_sponsorship_that_the_listing_gave(
+    store: Store, tmp_path: Path, rec: Recorder
+) -> None:
+    store.upsert_jobs(
+        [
+            bare_job(
+                description="Plain text with nothing about visas",
+                content_status="ok",
+                content_note="從頁面讀到",
+                sponsorship="no",
+            )
+        ]
+    )
+    client = reading_client(store, tmp_path, rec, StubReader())
+
+    post_content(client, "greenhouse:acme:1", "We sponsor H-1B visas.")
+
+    assert store.get_job("greenhouse:acme:1").sponsorship == "no"
+
+
+@pytest.mark.parametrize(
+    "outcome",
+    [
+        {"content_status": "ok", "description": "hello", "id": "other-id"},
+        {"content_status": "no_data", "content_note": "x", "id": "other-id"},
+        {"content_status": "no_data", "content_note": "x", "description": "hello"},
+        {"content_status": "ok", "content_note": ""},
+        {"content_status": "blocked", "content_note": "x"},
+        {"content_status": "later", "content_note": "x"},
+        {"content_status": "no_data"},
+        {"content_note": "x"},
+        {"content_status": "no_data", "content_note": 5},
+        {"content_status": ["no_data"], "content_note": "x"},
+        {},
+        None,
+        "no_data",
+        ["no_data", "x"],
+        5,
+    ],
+)
+def test_a_reader_answer_of_the_wrong_shape_is_an_error_and_changes_nothing_else(
+    store: Store, tmp_path: Path, rec: Recorder, outcome: object
+) -> None:
+    store.upsert_jobs([bare_job("a:1"), bare_job("a:2")])
+    ids = {job.id for job in store.list_jobs()}
+    client = reading_client(store, tmp_path, rec, lambda url: outcome)
+
+    assert post_read(client, "a:1").status_code == 303
+
+    assert {job.id for job in store.list_jobs()} == ids
+    saved = store.get_job("a:1")
+    assert (saved.description, saved.content_status) == ("", "error")
+    assert saved.content_note == "頁面讀取失敗：回傳的形狀不對"
+    assert store.get_job("a:2").content_status == ""
+
+
+def test_a_row_without_content_offers_reading_and_pasting(client: TestClient, store: Store) -> None:
+    store.upsert_jobs([bare_job()])
+
+    html = client.get("/jobs").text
+
+    assert "開頁面讀內文" in html
+    assert 'action="/jobs/read"' in html
+    assert "自己貼內文" in html
+    assert 'action="/jobs/content"' in html
+    assert hidden_values(html, "job_id") == ["greenhouse:acme:1", "greenhouse:acme:1"]
+    assert re.search(r'<textarea[^>]*name="text"[^>]*aria-label="[^"]+"', html)
+    assert "存內文" in html
+    assert "針對這則改履歷" not in html
+    assert "內文不對" not in html
+
+
+def test_a_row_with_content_looks_as_before(client: TestClient, store: Store) -> None:
+    store.upsert_jobs([bare_job(description=PAGE_TEXT, content_status="ok")])
+
+    html = client.get("/jobs").text
+
+    assert "針對這則改履歷" in html
+    assert "開頁面讀內文" not in html
+    assert "自己貼內文" not in html
+    assert "內文不對" not in html
+    assert "內文：" not in html
+
+
+@pytest.mark.parametrize("source", ["從頁面讀到", "自己貼的"])
+def test_a_row_with_read_or_pasted_content_says_where_it_came_from_and_can_be_corrected(
+    client: TestClient, store: Store, source: str
+) -> None:
+    store.upsert_jobs([bare_job(description=PAGE_TEXT, content_status="ok", content_note=source)])
+
+    html = client.get("/jobs").text
+
+    assert f"內文：{source}" in html
+    assert "內文不對？改貼" in html
+    assert 'action="/jobs/content"' in html
+    assert hidden_values(html, "job_id").count("greenhouse:acme:1") == 2  # 改履歷與改貼
+    assert "針對這則改履歷" in html
+    assert "開頁面讀內文" not in html
+
+
+def test_a_row_without_a_link_can_only_be_pasted(client: TestClient, store: Store) -> None:
+    store.upsert_jobs([bare_job(url="")])
+
+    html = client.get("/jobs").text
+
+    assert "開頁面讀內文" not in html
+    assert "自己貼內文" in html
+
+
+def test_the_waiting_hint_matches_how_long_the_default_reader_can_really_take(
+    client: TestClient, store: Store
+) -> None:
+    store.upsert_jobs([bare_job()])
+    default_wait = inspect.signature(pageread.read_page).parameters["timeout"].default
+    worst_case = default_wait + pageread.HARD_GRACE + pageread.EXIT_WAIT
+
+    html = client.get("/jobs").text
+
+    assert default_wait == 180
+    assert worst_case > 180  # 含硬上限的寬限，超過三分鐘了，提示就不能寫「最多三分鐘」
+    assert worst_case <= 210
+    assert "最多等三分鐘" not in html
+    assert "最多等約三分半" in html
+
+
+def test_the_forms_carry_the_current_list_path_and_query(client: TestClient, store: Store) -> None:
+    store.upsert_jobs([bare_job()])
+
+    html = client.get("/jobs?region=oc&level=all&junk=1").text
+
+    assert next_values(html).count("/jobs?level=all&region=oc") == 2, next_values(html)
+
+
+def hidden_values(html: str, name: str) -> list[str]:
+    tags = re.findall(rf'<input[^>]*name="{name}"[^>]*>', html)
+    return [unescape(re.search(r'value="([^"]*)"', tag)[1]) for tag in tags]
+
+
+def next_values(html: str) -> list[str]:
+    return hidden_values(html, "next")
+
+
+OC_LIST = "/jobs?region=oc&page=2"
+OC_TITLES = re.compile(r"Engineer \d\d")
+
+
+def oc_jobs(store: Store, count: int = 25) -> None:
+    """橘郡的職缺（沒有內文）：每頁 20 則，所以 region=oc 會有第 2 頁。"""
+    store.upsert_jobs(
+        [
+            bare_job(f"oc:{n:02d}", title=f"Engineer {n:02d}", location="Irvine, CA")
+            for n in range(count)
+        ]
+    )
+
+
+def test_the_forms_keep_the_filters_and_the_page_number(client: TestClient, store: Store) -> None:
+    oc_jobs(store)
+
+    html = client.get("/jobs?region=oc&level=all&page=2").text
+
+    values = next_values(html)
+    assert len(values) == 10  # 第 2 頁 5 則，每則兩個表單
+    assert set(values) == {"/jobs?level=all&region=oc&page=2"}
+
+
+def test_refusals_redraw_the_list_the_user_was_on(
+    store: Store, tmp_path: Path, rec: Recorder
+) -> None:
+    oc_jobs(store)
+    entered, release = threading.Event(), threading.Event()
+
+    def slow(url: str) -> PageContent:
+        entered.set()
+        release.wait(10)
+        return PageContent(description=PAGE_TEXT)
+
+    client = reading_client(store, tmp_path, rec, slow)
+    expected = client.get(OC_LIST)
+    worker = threading.Thread(target=lambda: post_read(client, "oc:00"))
+    worker.start()
+    try:
+        assert entered.wait(5), "第一個 reader 沒有被叫到"
+        busy = post_read(client, "oc:21", OC_LIST)
+    finally:
+        release.set()
+        worker.join(10)
+    empty = post_content(client, "oc:21", " ", OC_LIST)
+    for failed, status in ((busy, 409), (empty, 400)):
+        assert failed.status_code == status
+        assert OC_TITLES.findall(failed.text) == OC_TITLES.findall(expected.text)
+        assert set(next_values(failed.text)) == {OC_LIST}
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        "/jobs/read",
+        "/jobs/read?region=oc&page=2",
+        "//evil.example.com/jobs",
+        "//evil.example.com/jobs?region=oc&page=2",
+        "https://evil.example.com/jobs?region=oc&page=2",
+        "/jobsx?region=oc&page=2",
+        "/applications?region=oc&page=2",
+    ],
+)
+def test_refusals_only_go_back_to_a_list_page(
+    store: Store, tmp_path: Path, rec: Recorder, target: str
+) -> None:
+    oc_jobs(store)
+    client = reading_client(store, tmp_path, rec, StubReader())
+    plain = client.get("/jobs")
+
+    failed = post_content(client, "oc:21", " ", target)
+
+    assert failed.status_code == 400
+    assert OC_TITLES.findall(failed.text) == OC_TITLES.findall(plain.text)
+    assert set(next_values(failed.text)) == {"/jobs"}
+
+
+def test_an_unknown_job_redraws_the_list_the_user_was_on(
+    store: Store, tmp_path: Path, rec: Recorder
+) -> None:
+    oc_jobs(store)
+    client = reading_client(store, tmp_path, rec, StubReader())
+
+    failed = post_read(client, "nobody", OC_LIST)
+
+    assert failed.status_code == 404
+    assert set(next_values(failed.text)) == {OC_LIST}
+
+
+HOSTILE_IDS = [
+    "lever:acme:1/../fetch?",
+    "a/../manual?",
+    "x#y",
+    "a b",
+    "%2e%2e/%2e%2e",
+    '"><script>',
+    "a\\b",
+]
+FIXED_ACTIONS = {
+    "/jobs",
+    "/jobs/fetch",
+    "/jobs/refresh",
+    "/jobs/manual",
+    "/jobs/read",
+    "/jobs/content",
+    "/applications",
+}
+
+
+def test_form_actions_never_contain_a_job_id_and_the_hidden_field_names_the_right_job(
+    store: Store, tmp_path: Path, rec: Recorder
+) -> None:
+    urls = {job_id: f"https://example.com/j/{n}" for n, job_id in enumerate(HOSTILE_IDS)}
+    store.upsert_jobs([bare_job(job_id, url=url) for job_id, url in urls.items()])
+    marked = bare_job("m/../fetch?", description=PAGE_TEXT, content_status="ok")
+    store.upsert_jobs([marked.model_copy(update={"content_note": "從頁面讀到"})])
+    reader = StubReader()
+    client = reading_client(store, tmp_path, rec, reader)
+
+    html = client.get("/jobs").text
+
+    found = re.findall(r'<form[^>]*\baction="([^"]*)"', html)
+    actions = {urlsplit(urljoin("http://127.0.0.1/jobs", unescape(action))) for action in found}
+    assert {a.netloc for a in actions} == {"127.0.0.1"}
+    landed = {(a.path, a.query, a.fragment) for a in actions}  # 查詢字串與錨點也不能是 id 帶來的
+    assert landed <= {(path, "", "") for path in FIXED_ACTIONS}, sorted(landed)
+    sent = hidden_values(html, "job_id")
+    assert set(HOSTILE_IDS) <= set(sent)
+    for job_id in HOSTILE_IDS:
+        assert post_read(client, job_id).status_code == 303
+        assert store.get_job(job_id).description == PAGE_TEXT
+    assert reader.urls == [urls[job_id] for job_id in HOSTILE_IDS]
+
+
+def test_the_content_note_is_shown_next_to_the_status_and_escaped(
+    client: TestClient, store: Store
+) -> None:
+    note = "<script>alert(1)</script>"
+    store.upsert_jobs([bare_job(content_status="no_data", content_note=note)])
+
+    html = client.get("/jobs").text
+
+    assert "讀不到內文" in html
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in html
+    assert note not in html
 
 
 # ---- 一次一個大步驟 ----

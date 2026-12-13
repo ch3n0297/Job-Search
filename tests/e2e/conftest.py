@@ -14,6 +14,11 @@ from jobapply.web.app import create_app
 from .helpers import ApplyFormServer, RunningApp, company, fake_fetcher, fill_headless, serve
 
 
+def no_reader(url: str) -> dict[str, str]:
+    """預設的假 reader：不開任何瀏覽器。要真的讀頁面的測試用 start_app(reader=...) 覆蓋。"""
+    return {"content_status": "no_data", "content_note": "測試沒有注入 reader"}
+
+
 @pytest.fixture
 def start_app(tmp_path: Path) -> Iterator[Callable[..., str]]:
     """啟動一個本機 Web 服務，回傳它的網址；結束時確實停掉。可用關鍵字覆蓋注入的東西。"""
@@ -30,6 +35,7 @@ def start_app(tmp_path: Path) -> Iterator[Callable[..., str]]:
             "pdf_renderer": render.to_pdf,
             "filler": fill_headless,
             "seed": [company("acme")],
+            "reader": no_reader,
         } | overrides
         app = create_app(store, options.pop("llm"), tmp_path / f"data{n}", **options)
         live = serve(app)

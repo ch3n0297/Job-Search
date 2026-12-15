@@ -74,7 +74,7 @@ def browse_in_thread(url: str, timeout: float) -> PageContent | dict[str, Any]:
 def pids_mentioning(marker: str) -> set[int]:
     """命令列裡有 marker 的程序。瀏覽器的 --user-data-dir 會放在 TMPDIR 底下。"""
     listing = subprocess.run(
-        ["ps", "-axo", "pid=,command="], capture_output=True, text=True, check=True
+        ["ps", "-axww", "-o", "pid=,command="], capture_output=True, text=True, check=True
     ).stdout
     found = set()
     for line in listing.splitlines():
@@ -91,6 +91,22 @@ def wait_until(condition: Callable[[], bool], seconds: float = 8.0) -> bool:
             return True
         time.sleep(0.2)
     return condition()
+
+
+def test_the_process_listing_is_asked_not_to_truncate_command_lines(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Linux 的 ps 會把命令列截短，截掉 --user-data-dir 就認不出瀏覽器；要帶 ww。"""
+    calls: list[list[str]] = []
+
+    def fake_run(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        calls.append(args)
+        return subprocess.CompletedProcess(args, 0, stdout="42 browser --user-data-dir=/x\n")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    assert pids_mentioning("/x") == {42}
+    assert any("ww" in arg for arg in calls[0]), f"ps 的參數裡沒有 ww：{calls[0]}"
 
 
 @pytest.fixture

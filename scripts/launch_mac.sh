@@ -8,10 +8,20 @@ ACCOUNT="${USER:-$(id -un)}"
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 URL="http://127.0.0.1:8765"
 
+# 印給使用者貼的路徑：沒有特殊字元就用雙引號包起來、保留原樣（中文才看得懂）；
+# 有 " $ ` \ 時雙引號擋不住，退回 %q 跳脫。
+shell_path() {
+  case "$1" in
+    *'"'* | *'$'* | *'`'* | *'\'*) printf '%q' "$1" ;;
+    *) printf '"%s"' "$1" ;;
+  esac
+}
+
 key="$(security find-generic-password -a "$ACCOUNT" -s "$SERVICE" -w 2>/dev/null)"
 if [ -z "$key" ]; then
   echo "讀不到金鑰。可能是兩種情況：" >&2
-  echo "  1. 還沒設定金鑰：請重跑安裝（bash scripts/install_mac.sh）。" >&2
+  echo "  1. 還沒設定金鑰：請重跑安裝，把下面這一行貼到終端機：" >&2
+  printf 'bash %s\n' "$(shell_path "$REPO/scripts/install_mac.sh")" >&2
   echo "  2. 鑰匙圈沒有允許讀取：如果剛才跳出視窗問，請按「允許」，再試一次。" >&2
   exit 1
 fi
@@ -31,6 +41,8 @@ cd "$REPO" || exit 1
 # 服務放在自己的行程群組，連子行程一起停；TERM 不理就補 KILL，不能卡住。
 pid=""
 stop_service() {
+  # 清理做到一半又收到訊號，也要做完；離開碼仍是第一個訊號的。
+  trap '' INT TERM HUP
   [ -n "$pid" ] || return 0
   kill -s TERM -- "-$pid" 2>/dev/null
   n=0
@@ -45,9 +57,9 @@ stop_service() {
   pid=""
 }
 trap stop_service EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
-trap 'exit 129' HUP
+trap 'trap "" INT TERM HUP; exit 130' INT
+trap 'trap "" INT TERM HUP; exit 143' TERM
+trap 'trap "" INT TERM HUP; exit 129' HUP
 
 set -m
 (ANTHROPIC_API_KEY="$key" exec uv run --no-dev jobapply serve --data "$HOME/JobApply" --llm api --port 8765) \

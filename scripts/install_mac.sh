@@ -16,6 +16,15 @@ die() {
   exit 1
 }
 
+# 印給使用者貼的路徑：沒有特殊字元就用雙引號包起來、保留原樣（中文才看得懂）；
+# 有 " $ ` \ 時雙引號擋不住，退回 %q 跳脫。
+shell_path() {
+  case "$1" in
+    *'"'* | *'$'* | *'`'* | *'\'*) printf '%q' "$1" ;;
+    *) printf '"%s"' "$1" ;;
+  esac
+}
+
 if [ "$(uname)" != "Darwin" ]; then
   die "這支安裝腳本只能在 Mac 上用。"
 fi
@@ -23,19 +32,35 @@ fi
 if [ "${1:-}" = "--uninstall" ]; then
   security delete-generic-password -a "$ACCOUNT" -s "$SERVICE" >/dev/null 2>&1
   delete_rc=$?
-  rm -f "$SHORTCUT"
   uninstall_rc=0
+  shortcut_failed=0
+  if [ -e "$SHORTCUT" ] || [ -L "$SHORTCUT" ]; then
+    rm -f "$SHORTCUT" 2>/dev/null
+    if [ -e "$SHORTCUT" ] || [ -L "$SHORTCUT" ]; then
+      shortcut_msg="桌面的「履歷小幫手」沒有刪掉，請自己把它丟進垃圾桶。"
+      shortcut_failed=1
+      uninstall_rc=1
+    else
+      shortcut_msg="已移除桌面的「履歷小幫手」。"
+    fi
+  else
+    shortcut_msg="桌面本來就沒有「履歷小幫手」。"
+  fi
   # 離開碼 0 是刪掉了，44 是本來就沒有；其他都是沒刪成。
   case "$delete_rc" in
     0) echo "已移除鑰匙圈裡的金鑰。" ;;
     44) echo "鑰匙圈裡本來就沒有金鑰。" ;;
     *)
-      echo "鑰匙圈裡的金鑰沒有刪掉（security 回傳 $delete_rc）。請打開「鑰匙圈存取」，搜尋 $SERVICE 自己刪除。" >&2
+      echo "鑰匙圈裡的金鑰沒有刪掉（security 回傳 ${delete_rc}）。請打開「鑰匙圈存取」，搜尋 $SERVICE 自己刪除。" >&2
       uninstall_rc=1
       ;;
   esac
-  echo "已移除桌面的「履歷小幫手」。"
-  echo "你的資料（履歷與申請紀錄）還留在 $DATA_DIR，要刪請自己刪。"
+  if [ "$shortcut_failed" = 1 ]; then
+    echo "$shortcut_msg" >&2
+  else
+    echo "$shortcut_msg"
+  fi
+  echo "你的資料（履歷與申請紀錄）還留在 ${DATA_DIR}，要刪請自己刪。"
   exit "$uninstall_rc"
 elif [ $# -gt 0 ]; then
   die "用法：bash scripts/install_mac.sh [--uninstall]"
@@ -56,9 +81,21 @@ uv run --no-dev playwright install chromium || die "瀏覽器元件安裝失敗�
 if [ -n "${JOBAPPLY_INSTALL_KEY_FILE:-}" ]; then
   IFS= read -r key < "$JOBAPPLY_INSTALL_KEY_FILE"
 else
+  # 輸入時關了回顯；中途被中斷就先把終端機還原，不然使用者的視窗會停在不回顯。
+  tty_state=""
+  if [ -t 0 ]; then
+    tty_state="$(stty -g 2>/dev/null)"
+  fi
+  restore_tty() {
+    [ -z "$tty_state" ] || stty "$tty_state" 2>/dev/null
+  }
+  trap 'trap "" INT TERM HUP; restore_tty; exit 130' INT
+  trap 'trap "" INT TERM HUP; restore_tty; exit 143' TERM
+  trap 'trap "" INT TERM HUP; restore_tty; exit 129' HUP
   printf '請貼上 API 金鑰（輸入時畫面不會顯示）：' >&2
   IFS= read -rs key
   printf '\n' >&2
+  trap - INT TERM HUP
 fi
 key="${key#"${key%%[![:space:]]*}"}"
 key="${key%"${key##*[![:space:]]}"}"
@@ -74,7 +111,7 @@ security add-generic-password -a "$ACCOUNT" -s "$SERVICE" -w "$key" -U >/dev/nul
   || die "金鑰存進鑰匙圈失敗。請重跑安裝。"
 key=""
 
-mkdir -p "$DATA_DIR" || die "無法建立資料夾 $DATA_DIR。"
+mkdir -p "$DATA_DIR" || die "無法建立資料夾 ${DATA_DIR}。"
 
 mkdir -p "$HOME/Desktop" || die "無法建立桌面資料夾。"
 printf '#!/bin/bash\nexec bash %q\n' "$REPO/scripts/launch_mac.sh" > "$SHORTCUT" || die "無法建立桌面捷徑。"
@@ -87,6 +124,8 @@ pid=""
 
 # 服務放在自己的行程群組，連它開的子行程一起停；TERM 不理就補 KILL，不能卡住。
 stop_service() {
+  # 清理做到一半又收到訊號，也要做完；離開碼仍是第一個訊號的。
+  trap '' INT TERM HUP
   [ -n "$pid" ] || return 0
   kill -s TERM -- "-$pid" 2>/dev/null
   n=0
@@ -110,9 +149,9 @@ cleanup() {
 }
 
 trap cleanup EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
-trap 'exit 129' HUP
+trap 'trap "" INT TERM HUP; exit 130' INT
+trap 'trap "" INT TERM HUP; exit 143' TERM
+trap 'trap "" INT TERM HUP; exit 129' HUP
 
 check_dir="$(mktemp -d "${TMPDIR:-/tmp}/jobapply-check.XXXXXX")" || die "無法建立暫時資料夾。"
 port=$((20000 + RANDOM % 30000))
@@ -121,7 +160,7 @@ while (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null; do
 done
 set -m
 (cd "$REPO" && exec uv run --no-dev jobapply serve --data "$check_dir" --llm fake --port "$port") \
-  </dev/null >/dev/null 2>&1 &
+  </dev/null >"$check_dir/serve.log" 2>&1 &
 pid=$!
 set +m
 
@@ -143,6 +182,11 @@ while [ "$i" -lt 60 ]; do
   sleep 0.5
   i=$((i + 1))
 done
+stop_service
+if [ "$ok" != 1 ]; then
+  echo "服務的輸出（最後 20 行）：" >&2
+  tail -n 20 "$check_dir/serve.log" >&2
+fi
 cleanup
 
 if [ "$ok" != 1 ]; then
@@ -153,4 +197,5 @@ echo
 echo "裝好了。"
 echo "啟動：點桌面的「履歷小幫手」。"
 echo "資料放在：$DATA_DIR"
-echo "移除：bash scripts/install_mac.sh --uninstall（資料夾不會被刪）"
+echo "要移除的話，把下面這一行貼到終端機（資料夾不會被刪）："
+printf 'bash %s --uninstall\n' "$(shell_path "$REPO/scripts/install_mac.sh")"

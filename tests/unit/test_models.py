@@ -27,6 +27,40 @@ def make_edit(**overrides: object) -> Edit:
     return Edit.model_validate(fields)
 
 
+@pytest.mark.parametrize("board", ["a/b", "a b", "", "   ", "a?b"])
+def test_company_rejects_board_that_cannot_go_in_a_url(board: str) -> None:
+    from jobapply.models import Company
+
+    with pytest.raises(ValidationError):
+        Company(source="greenhouse", board=board, name="Acme Robotics")
+
+
+def test_company_strips_board_and_name() -> None:
+    from jobapply.models import Company
+
+    company = Company(source="lever", board=" acme.co_1-x ", name="  Acme Robotics ")
+
+    assert (company.board, company.name) == ("acme.co_1-x", "Acme Robotics")
+
+
+def test_company_rejects_blank_name_and_manual_source() -> None:
+    from jobapply.models import Company
+
+    with pytest.raises(ValidationError):
+        Company(source="ashby", board="acme", name="  ")
+    with pytest.raises(ValidationError):
+        Company.model_validate({"source": "manual", "board": "acme", "name": "Acme"})
+
+
+def test_company_defaults() -> None:
+    from jobapply.models import Company
+
+    company = Company(source="ashby", board="acme", name="Acme Robotics")
+
+    assert (company.tags, company.enabled, company.fetched_at) == ([], True, None)
+    assert (company.job_count, company.last_error) == (None, "")
+
+
 def test_resume_outline_defaults_are_empty_and_unshared() -> None:
     first, second = ResumeOutline(), ResumeOutline()
     assert (first.seniority, first.years, first.summary) == ("unknown", None, "")

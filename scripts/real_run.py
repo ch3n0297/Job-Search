@@ -19,6 +19,7 @@ import sys
 import threading
 import time
 import traceback
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -29,16 +30,16 @@ import uvicorn
 from playwright.sync_api import Locator, Page, sync_playwright
 from pypdf import PdfReader
 
-from jobapply import fill, jobs, pipeline, render
-from jobapply.boards import DEFAULT_BOARDS, parse_boards
+from jobapply import companies, fill, jobs, pipeline, render
 from jobapply.fill import FillReport, Profile
 from jobapply.llm import LLM, LLMError, demo_llm, get_llm
-from jobapply.models import Job
+from jobapply.models import Company, Job
 from jobapply.store import Store
 from jobapply.web.app import create_app
 
-WAIT_MS = 180_000  # 模型呼叫與讀看板可能要十到六十秒，等待頁面的逾時給足
-DEFAULT_BOARD_COUNT = 3
+WAIT_MS = 180_000  # 模型呼叫與讀職缺可能要十到六十秒，等待頁面的逾時給足
+# 預設只抓這三家；都要在種子名單裡
+DEFAULT_COMPANIES = [("ashby", "baseten"), ("ashby", "replit"), ("ashby", "modal")]
 TEST_PROFILE = Profile(
     first_name="Test",
     last_name="User",
@@ -174,7 +175,8 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument("--resume", type=Path, help="履歷 PDF（--offline 可省略）")
     parser.add_argument("--out", type=Path, required=True, help="紀錄與截圖放這裡")
     parser.add_argument("--llm", default="auto", choices=["auto", "api", "cli", "fake"])
-    parser.add_argument("--boards", help="看板清單，例如 ashby:replit,greenhouse:vercel")
+    parser.add_argument("--boards", help="只抓這幾家，例如 ashby:replit,greenhouse:vercel")
+    parser.add_argument("--all", action="store_true", help="抓完整的種子名單")
     parser.add_argument("--offline", action="store_true", help="全部用假的，不連網路")
     parser.add_argument("--headed", action="store_true", help="開有畫面的瀏覽器")
     args = parser.parse_args(argv)
@@ -182,13 +184,31 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
         parser.error("沒有 --offline 時一定要給 --resume（履歷 PDF 的路徑）")
     if args.resume is not None and not args.resume.is_file():
         parser.error(f"找不到履歷檔：{args.resume}")
+    if args.all and args.boards:
+        parser.error("--all 和 --boards 只能擇一")
     return args
 
 
-def boards_from(args: argparse.Namespace) -> list[tuple[str, str]]:
+def boards_to_companies(text: str) -> list[Company]:
+    """「來源:代號,來源:代號」轉成公司；名稱用代號首字大寫。"""
+    found = []
+    for item in text.split(","):
+        source, sep, board = item.strip().partition(":")
+        if not sep:
+            raise ValueError(f"格式不對（要 來源:代號）：{item!r}")
+        row = {"source": source, "board": board, "name": board.capitalize()}
+        found.append(Company.model_validate(row))
+    return found
+
+
+def companies_from(args: argparse.Namespace) -> list[Company]:
+    seed = companies.load_seed()
+    if args.all:
+        return seed
     if args.boards:
-        return parse_boards(args.boards.replace(",", "\n"))
-    return DEFAULT_BOARDS[:DEFAULT_BOARD_COUNT]
+        return boards_to_companies(args.boards)
+    by_key = {(c.source, c.board): c for c in seed}
+    return [by_key[key] for key in DEFAULT_COMPANIES]
 
 
 def offline_fetcher(source: str, board: str) -> list[Job]:
@@ -225,14 +245,41 @@ def render_in_thread(markdown: str, path: Path) -> Path:
     return result[0]
 
 
+class FetchClock:
+    """記下所有抓取呼叫從第一個開始到最後一個結束的時間。"""
+
+    def __init__(self, fetcher: Callable[[str, str], list[Job]]) -> None:
+        self._fetcher = fetcher
+        self._lock = threading.Lock()
+        self._first: float | None = None
+        self._last: float | None = None
+
+    def __call__(self, source: str, board: str) -> list[Job]:
+        with self._lock:
+            if self._first is None:
+                self._first = time.monotonic()
+        try:
+            return self._fetcher(source, board)
+        finally:
+            with self._lock:
+                self._last = time.monotonic()
+
+    def seconds(self) -> float:
+        with self._lock:
+            return 0.0 if self._first is None or self._last is None else self._last - self._first
+
+
 class Session:
     """走完五步所需的狀態；每個 step_* 回傳要寫進 transcript 的行。"""
 
-    def __init__(self, page: Page, base: str, args: argparse.Namespace, out: Path) -> None:
+    def __init__(
+        self, page: Page, base: str, args: argparse.Namespace, out: Path, clock: FetchClock
+    ) -> None:
         self.page = page
         self.base = base
         self.args = args
         self.out = out
+        self.clock = clock
         self.resume_pdf: Path = args.resume
         self.form: FakeForm | None = None
         self.reports: list[FillReport] = []
@@ -286,21 +333,19 @@ class Session:
     def step_run(self) -> list[str]:
         page = self.page
         assert self.store is not None
-        boards = ", ".join(f"{s}:{b}" for s, b in boards_from(self.args))
-        # 先在職缺頁設好看板，「找適合我的職缺」會沿用這組設定
-        page.goto(f"{self.base}/jobs")
-        page.get_by_label("看板清單").fill(boards.replace(", ", "\n"))
-        page.get_by_role("button", name="找職缺").click()
-        self.wait_outcome(".banner.ok")
         page.goto(self.base)
         page.get_by_role("button", name="找適合我的職缺").click()
         self.wait_outcome("#run-done")  # 執行中的頁面每兩秒自己重新整理
         state = pipeline.load_state(self.store)
+        rows = self.store.list_companies(enabled_only=True)
+        failed = [row for row in rows if row.last_error]
         passed = page.locator("main > table.matches tbody tr")
         blocked = page.locator("#blocked tbody tr")
         lines = [
-            f"- 操作：在職缺頁設定看板 {boards}，回首頁按「找適合我的職缺」，等結果頁出現。",
-            f"- 看板抓回 {state.fetched} 則、符合地點與簽證條件 {state.candidates} 則、"
+            "- 操作：回首頁按「找適合我的職缺」（用公司名單裡啟用的公司），等結果頁出現。",
+            f"- 抓了 {len(rows)} 家公司、{len(failed)} 家失敗，"
+            f"抓取花了 {self.clock.seconds():.1f} 秒",
+            f"- 公司名單抓回 {state.fetched} 則、符合地點與簽證條件 {state.candidates} 則、"
             f"進粗篩 {state.shortlisted} 則",
             f"- 模型打分 {state.scored} 則、通過 {state.passed} 則、"
             f"新建修改提案 {len(state.tailored)} 份",
@@ -451,7 +496,11 @@ def run(args: argparse.Namespace) -> int:
     except LLMError as exc:
         transcript.add("失敗：選模型後端", [f"- 錯誤：{exc}"])
         return 1
-    boards = boards_from(args)
+    try:
+        seed = companies_from(args)
+    except ValueError as exc:
+        transcript.add("失敗：公司名單", [f"- 錯誤：{exc}"])
+        return 1
     transcript.add(
         "執行資訊",
         [
@@ -460,19 +509,24 @@ def run(args: argparse.Namespace) -> int:
             f"- 模型後端：{type(llm).__name__}（{llm.name}）",
             f"- 打分的模型：{type(screen_llm).__name__}（{screen_llm.name}）",
             f"- 履歷：{args.resume or '（離線自產的樣本）'}",
-            f"- 看板：{', '.join(f'{s}:{b}' for s, b in boards)}",
+            f"- 公司名單：{len(seed)} 家（{', '.join(f'{c.source}:{c.board}' for c in seed[:10])}"
+            f"{'…' if len(seed) > 10 else ''}）",
             f"- 瀏覽器：{'有畫面' if args.headed else 'headless'}；輸出：{out}",
         ],
     )
     store = Store(out / "run.sqlite")
     try:
-        return drive(args, (llm, screen_llm), store, transcript)
+        return drive(args, (llm, screen_llm), store, transcript, seed)
     finally:
         store.close()
 
 
 def drive(
-    args: argparse.Namespace, llms: tuple[LLM, LLM], store: Store, transcript: Transcript
+    args: argparse.Namespace,
+    llms: tuple[LLM, LLM],
+    store: Store,
+    transcript: Transcript,
+    seed: list[Company],
 ) -> int:
     out: Path = args.out
     reports: list[FillReport] = []
@@ -483,17 +537,17 @@ def drive(
         reports.append(report)
         return report
 
-    fetcher = offline_fetcher if args.offline else jobs.fetch
+    clock = FetchClock(offline_fetcher if args.offline else jobs.fetch)
     llm, screen_llm = llms
     app = create_app(
-        store, llm, out / "data", fetcher=fetcher, filler=filler, screen_llm=screen_llm
+        store, llm, out / "data", fetcher=clock, filler=filler, screen_llm=screen_llm, seed=seed
     )
     with FakeForm() as form, LiveApp(app) as live, sync_playwright() as pw:
         browser = pw.chromium.launch(headless=not args.headed)
         try:
             page = browser.new_page(viewport={"width": 1100, "height": 900})
             page.set_default_timeout(30_000)
-            session = Session(page, live.url, args, out)
+            session = Session(page, live.url, args, out, clock)
             session.form = form
             session.reports = reports
             session.store = store

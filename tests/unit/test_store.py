@@ -1,12 +1,16 @@
 import threading
 from collections.abc import Iterator
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import pytest
 
 from jobapply.fill import Profile
 from jobapply.models import Application, Edit, Job, MatchScore, Pending, ResumeOutline
 from jobapply.store import Store
+
+if TYPE_CHECKING:
+    from jobapply.models import Company
 
 
 @pytest.fixture
@@ -30,6 +34,120 @@ def make_match(job_id: str, skills: int = 3) -> MatchScore:
     return MatchScore(
         job_id=job_id, skills=skills, level=3, domain=3, reason="fits", passed=True, scored_at="t"
     )
+
+
+def make_company(
+    board: str = "acme", name: str = "Acme Robotics", **overrides: object
+) -> "Company":
+    from jobapply.models import Company
+
+    fields: dict[str, object] = {"source": "greenhouse", "board": board, "name": name}
+    fields.update(overrides)
+    return Company.model_validate(fields)
+
+
+def test_save_company_update_keeps_fetch_record(store: Store) -> None:
+    store.save_company(make_company())
+    store.record_fetch("greenhouse", "acme", at="2026-01-01T00:00:00", job_count=7)
+
+    store.save_company(make_company(name="Acme Labs", tags=["ai"], enabled=False))
+
+    [company] = store.list_companies()
+    assert (company.name, company.tags, company.enabled) == ("Acme Labs", ["ai"], False)
+    assert (company.fetched_at, company.job_count) == ("2026-01-01T00:00:00", 7)
+
+
+def test_failed_fetch_keeps_last_success(store: Store) -> None:
+    store.save_company(make_company())
+    store.record_fetch("greenhouse", "acme", at="t1", job_count=7)
+
+    store.record_fetch("greenhouse", "acme", at="t2", error="HTTP 500")
+
+    [company] = store.list_companies()
+    assert (company.fetched_at, company.job_count, company.last_error) == ("t1", 7, "HTTP 500")
+
+
+def test_successful_fetch_clears_last_error(store: Store) -> None:
+    store.save_company(make_company())
+    store.record_fetch("greenhouse", "acme", at="t1", error="HTTP 500")
+
+    store.record_fetch("greenhouse", "acme", at="t2", job_count=3)
+
+    [company] = store.list_companies()
+    assert (company.last_error, company.fetched_at, company.job_count) == ("", "t2", 3)
+
+
+def test_record_fetch_for_unknown_company_does_nothing(store: Store) -> None:
+    store.record_fetch("greenhouse", "ghost", at="t1", job_count=1)
+
+    assert store.list_companies() == []
+
+
+def test_seed_companies_only_fills_an_empty_table(store: Store) -> None:
+    store.save_company(make_company("mine", "Mine Inc"))
+
+    added = store.seed_companies([make_company("a1", "A One"), make_company("b2", "B Two")])
+
+    assert added == 0
+    assert [c.board for c in store.list_companies()] == ["mine"]
+
+
+def test_seed_companies_fills_empty_table_and_returns_count(store: Store) -> None:
+    added = store.seed_companies([make_company("a1", "A One"), make_company("b2", "B Two")])
+
+    assert added == 2
+    assert [c.board for c in store.list_companies()] == ["a1", "b2"]
+
+
+def test_seeding_again_does_not_reenable_disabled_company(store: Store) -> None:
+    seed = [make_company("a1", "A One"), make_company("b2", "B Two")]
+    store.seed_companies(seed)
+    assert store.set_company_enabled("greenhouse", "a1", False) is True
+
+    assert store.seed_companies(seed) == 0
+
+    enabled = {c.board: c.enabled for c in store.list_companies()}
+    assert enabled == {"a1": False, "b2": True}
+
+
+def test_set_company_enabled_unknown_returns_false(store: Store) -> None:
+    assert store.set_company_enabled("greenhouse", "ghost", False) is False
+
+
+def test_list_companies_enabled_only_and_sorted_case_insensitively(store: Store) -> None:
+    store.save_company(make_company("b", "beta"))
+    store.save_company(make_company("a", "Alpha"))
+    store.save_company(make_company("c", "Charlie"))
+    store.set_company_enabled("greenhouse", "c", False)
+
+    assert [c.name for c in store.list_companies()] == ["Alpha", "beta", "Charlie"]
+    assert [c.name for c in store.list_companies(enabled_only=True)] == ["Alpha", "beta"]
+
+
+def test_last_fetched_at_is_latest_or_none(store: Store) -> None:
+    store.save_company(make_company("a", "A"))
+    store.save_company(make_company("b", "B"))
+    assert store.last_fetched_at() is None
+
+    store.record_fetch("greenhouse", "a", at="2026-01-02T00:00:00", job_count=1)
+    store.record_fetch("greenhouse", "b", at="2026-01-03T00:00:00", job_count=1)
+
+    assert store.last_fetched_at() == "2026-01-03T00:00:00"
+
+
+def test_companies_survive_reopening_database(tmp_path: Path) -> None:
+    path = tmp_path / "db.sqlite"
+    first = Store(path)
+    first.save_company(make_company(tags=["ai", "robots"]))
+    first.record_fetch("greenhouse", "acme", at="t1", job_count=4)
+    first.close()
+    expected = make_company(tags=["ai", "robots"], fetched_at="t1", job_count=4)
+
+    second = Store(path)
+    try:
+        assert second.list_companies() == [expected]
+    finally:
+        second.close()
 
 
 def test_matches_saved_listed_overwritten_by_job_id_and_cleared(store: Store) -> None:

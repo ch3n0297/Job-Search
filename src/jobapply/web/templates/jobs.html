@@ -5,15 +5,19 @@
 <div class="banner warn">還沒有公版履歷。<a href="/resume">先到步驟一儲存履歷</a>，才能針對職缺修改。</div>
 {% endif %}
 
+{% if stale_text %}
+<div class="banner warn" id="stale">{{ stale_text }}</div>
+{% endif %}
+
 {% if fetch_result %}
 <div class="banner ok">
-  這次從看板讀到 {{ fetch_result.fetched }} 則，符合條件並存下 {{ fetch_result.saved }} 則。
+  這次從公司名單讀到 {{ fetch_result.fetched }} 則，符合條件並存下 {{ fetch_result.saved }} 則。
 </div>
 {% if fetch_result.failures %}
 <div class="banner warn">
-  <p>這幾個看板失敗了（其他看板不受影響）：</p>
+  <p>這幾家公司失敗了（其他公司不受影響）：</p>
   <ul>
-    {% for board, reason in fetch_result.failures %}<li>{{ board }}：{{ reason }}</li>{% endfor %}
+    {% for failure in fetch_result.failures %}<li>{{ failure }}</li>{% endfor %}
   </ul>
 </div>
 {% endif %}
@@ -21,11 +25,9 @@
 
 <div class="columns">
   <section class="card">
-    <h2>從看板找</h2>
+    <h2>從公司名單找</h2>
+    <p class="muted">會從名單裡啟用的 {{ company_count }} 家公司抓。<a href="/companies">管理公司名單</a></p>
     <form method="post" action="/jobs/fetch" data-busy-text="處理中，大約需要十到三十秒…">
-      <label>看板清單（每行一個，格式「來源:代號」）
-        <textarea name="boards" rows="8" spellcheck="false">{{ form.boards }}</textarea>
-      </label>
       <label class="inline"><input type="checkbox" name="california" {{ 'checked' if form.california }}> 只看加州</label>
       <label class="inline"><input type="checkbox" name="remote" {{ 'checked' if form.remote }}> 包含美國遠端</label>
       <label class="inline"><input type="checkbox" name="sponsorship" {{ 'checked' if form.sponsorship }}> 我需要簽證贊助</label>
@@ -50,14 +52,10 @@
 </div>
 
 <h2>已存的職缺（共 {{ total }} 則）</h2>
-{% if last_fetch_at %}
-<form class="refresh" method="post" action="/jobs/refresh" data-busy-text="處理中，大約需要十到三十秒…">
-  <span class="muted">上次更新：{{ last_fetch_at }}</span>
+<form class="refresh" method="post" action="/jobs/refresh" data-busy-text="處理中，公司多的時候可能要一兩分鐘…">
+  {% if last_fetch_at %}<span class="muted">上次更新：{{ last_fetch_at }}</span>{% endif %}
   <button class="button secondary small" type="submit">更新職缺</button>
 </form>
-{% else %}
-<p class="muted">還沒有從看板找過職缺。</p>
-{% endif %}
 {% if total %}
 <form class="filters" method="get" action="/jobs">
   <label>查詢

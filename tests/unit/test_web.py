@@ -15,12 +15,11 @@ from pypdf import PdfWriter
 
 from jobapply import fill as fill_mod
 from jobapply import pipeline, resume_import
-from jobapply.boards import DEFAULT_BOARDS
 from jobapply.fill import FillAction, FillReport, Profile
 from jobapply.jobs import JobSourceError
 from jobapply.llm import FakeLLM, LLMError, demo_llm
 from jobapply.match import RatingBatch
-from jobapply.models import Application, Edit, Job, MatchScore, ResumeOutline, RunState
+from jobapply.models import Application, Company, Edit, Job, MatchScore, ResumeOutline, RunState
 from jobapply.outline import ResumeFacts
 from jobapply.store import Store
 from jobapply.tailor import Proposal, StructureError
@@ -40,6 +39,17 @@ jane@example.com
 - Wrote documentation for new hires.
 """
 POSTING = "We need an engineer who knows React and Python."
+SEED = [
+    Company(source="greenhouse", board="acme", name="Acme Robotics"),
+    Company(source="lever", board="beta", name="Beta Labs"),
+]
+LAST_FETCH = {
+    "california": True,
+    "remote": True,
+    "sponsorship": False,
+    "keyword": "",
+    "at": "2020-01-01T08:30:00",
+}
 
 
 def write_pdf(path: Path, pages: int) -> None:
@@ -100,7 +110,7 @@ def make_client(
         pdf_renderer=rec.pdf_renderer,
         filler=rec.filler,
         **kwargs,
-        **options,
+        **({"seed": SEED} | options),
     )
     return TestClient(app)
 
@@ -128,7 +138,7 @@ def test_unticking_sponsorship_is_remembered_by_the_jobs_form(
     store: Store, tmp_path: Path, rec: Recorder
 ) -> None:
     client = make_client(store, tmp_path, rec, fetcher=lambda source, board: [])
-    client.post("/jobs/fetch", data={"boards": "greenhouse:acme", "california": "on"})
+    client.post("/jobs/fetch", data={"california": "on"})
     boxes = boxes_of(client.get("/jobs").text)
     assert "checked" in boxes["california"]
     assert "checked" not in boxes["remote"]
@@ -374,9 +384,14 @@ def test_empty_edit_list_message(store: Store, tmp_path: Path, rec: Recorder) ->
     assert rec.html is not None
 
 
-def test_fetch_keeps_other_boards_when_one_fails(
+def test_fetch_keeps_other_companies_when_one_fails(
     store: Store, tmp_path: Path, rec: Recorder
 ) -> None:
+    seed = [
+        Company(source="greenhouse", board="good", name="Good Co"),
+        Company(source="greenhouse", board="broken", name="Broken Co"),
+    ]
+
     def fetcher(source: str, board: str) -> list[Job]:
         if board == "broken":
             raise JobSourceError("greenhouse:broken 回應 HTTP 404")
@@ -390,13 +405,10 @@ def test_fetch_keeps_other_boards_when_one_fails(
             )
         ]
 
-    client = make_client(store, tmp_path, rec, fetcher=fetcher)
-    page = client.post(
-        "/jobs/fetch",
-        data={"boards": "greenhouse:good\ngreenhouse:broken", "california": "on", "keyword": "eng"},
-    )
+    client = make_client(store, tmp_path, rec, fetcher=fetcher, seed=seed)
+    page = client.post("/jobs/fetch", data={"california": "on", "keyword": "eng"})
     assert [job.id for job in store.list_jobs()] == ["greenhouse:good:1"]
-    assert "greenhouse:broken" in page.text
+    assert "Broken Co（greenhouse:broken）" in page.text
     assert "HTTP 404" in page.text
     assert "存下 1 則" in page.text
     assert ">Good<" in page.text
@@ -406,24 +418,144 @@ def test_fetch_survives_network_errors(store: Store, tmp_path: Path, rec: Record
     def fetcher(source: str, board: str) -> list[Job]:
         raise httpx.ConnectError("連不上")
 
-    client = make_client(store, tmp_path, rec, fetcher=fetcher)
-    page = client.post("/jobs/fetch", data={"boards": "lever:zoox"})
+    seed = [Company(source="lever", board="zoox", name="Zoox")]
+    client = make_client(store, tmp_path, rec, fetcher=fetcher, seed=seed)
+    page = client.post("/jobs/fetch")
     assert page.status_code == 200
-    assert "lever:zoox：連不上" in page.text
+    assert "Zoox（lever:zoox）：連不上" in page.text
 
 
-def test_fetch_form_errors(client: TestClient) -> None:
-    bad = client.post("/jobs/fetch", data={"boards": "no-colon-here"})
-    assert bad.status_code == 400
-    assert "第 1 行格式不對" in bad.text
-    empty = client.post("/jobs/fetch", data={"boards": "# 只有註解"})
-    assert empty.status_code == 400
-    assert "請至少填一個看板" in empty.text
+def one_job_each(calls: list[tuple[str, str]]) -> Callable[[str, str], list[Job]]:
+    def fetcher(source: str, board: str) -> list[Job]:
+        calls.append((source, board))
+        return [
+            Job(
+                id=f"{source}:{board}:1",
+                source="greenhouse",
+                company=board.title(),
+                title="Engineer",
+                location="San Francisco, CA",
+            )
+        ]
+
+    return fetcher
+
+
+def test_app_seeds_the_company_table_only_once(store: Store, tmp_path: Path, rec: Recorder) -> None:
+    make_client(store, tmp_path, rec, seed=SEED)
+    assert [c.board for c in store.list_companies()] == ["acme", "beta"]
+
+    store.set_company_enabled("greenhouse", "acme", False)
+    make_client(store, tmp_path, rec, seed=SEED)
+
+    enabled = {c.board: c.enabled for c in store.list_companies()}
+    assert enabled == {"acme": False, "beta": True}
+
+
+def test_jobs_fetch_reads_only_the_enabled_companies(
+    store: Store, tmp_path: Path, rec: Recorder
+) -> None:
+    calls: list[tuple[str, str]] = []
+    client = make_client(store, tmp_path, rec, fetcher=one_job_each(calls), seed=SEED)
+    store.set_company_enabled("lever", "beta", False)
+
+    page = client.post("/jobs/fetch", data={"california": "on"})
+
+    assert page.status_code == 200
+    assert calls == [("greenhouse", "acme")]
+    assert [job.id for job in store.list_jobs()] == ["greenhouse:acme:1"]
+    assert "存下 1 則" in page.text
+    assert "boards" not in json.loads(store.get_meta("last_fetch") or "{}")
+
+
+def test_jobs_fetch_reports_the_failed_companies(
+    store: Store, tmp_path: Path, rec: Recorder
+) -> None:
+    def fetcher(source: str, board: str) -> list[Job]:
+        if board == "beta":
+            raise JobSourceError("lever:beta 回應 HTTP 404")
+        return []
+
+    client = make_client(store, tmp_path, rec, fetcher=fetcher, seed=SEED)
+
+    page = client.post("/jobs/fetch", data={"california": "on"})
+
+    assert page.status_code == 200
+    assert "這幾家公司失敗了" in page.text
+    assert "Beta Labs" in page.text
+    assert "HTTP 404" in page.text
+
+
+def test_jobs_fetch_without_enabled_companies_is_an_error(
+    store: Store, tmp_path: Path, rec: Recorder
+) -> None:
+    calls: list[tuple[str, str]] = []
+    client = make_client(store, tmp_path, rec, fetcher=one_job_each(calls), seed=SEED)
+    for company in SEED:
+        store.set_company_enabled(company.source, company.board, False)
+
+    response = client.post("/jobs/fetch", data={"california": "on"})
+
+    assert response.status_code == 400
+    assert "沒有啟用的公司。" in response.text
+    assert calls == []
+
+
+def test_refresh_without_a_previous_fetch_uses_the_default_conditions(
+    store: Store, tmp_path: Path, rec: Recorder
+) -> None:
+    calls: list[tuple[str, str]] = []
+    client = make_client(store, tmp_path, rec, fetcher=one_job_each(calls), seed=SEED)
+    assert store.get_meta("last_fetch") is None
+    assert "上次更新" not in client.get("/jobs").text
+
+    response = client.post("/jobs/refresh")
+
+    assert response.status_code == 200
+    assert sorted(calls) == [("greenhouse", "acme"), ("lever", "beta")]
+    assert "存下 2 則" in response.text
+    assert len(store.list_jobs()) == 2
+
+
+def test_old_last_fetch_with_boards_is_ignored(store: Store, tmp_path: Path, rec: Recorder) -> None:
+    calls: list[tuple[str, str]] = []
+    client = make_client(store, tmp_path, rec, fetcher=one_job_each(calls), seed=SEED)
+    old = LAST_FETCH | {"boards": "greenhouse:old\nlever:gone"}
+    store.set_meta("last_fetch", json.dumps(old))
+
+    assert client.get("/jobs").status_code == 200
+    refreshed = client.post("/jobs/refresh")
+
+    assert refreshed.status_code == 200
+    assert sorted(calls) == [("greenhouse", "acme"), ("lever", "beta")]
+    assert "boards" not in json.loads(store.get_meta("last_fetch") or "{}")
+
+
+def test_one_click_run_updates_the_last_fetched_time_from_the_company_table(
+    store: Store, tmp_path: Path, rec: Recorder, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(web_app, "_now", lambda: "2026-12-10T09:30:00")
+    client = make_client(
+        store,
+        tmp_path,
+        rec,
+        fetcher=lambda source, board: [],
+        seed=SEED,
+        spawn=lambda task: task(),
+    )
+    store.save_resume(RESUME)
+    store.save_outline(ResumeOutline(skills=["python"], target_roles=["engineer"]))
+
+    client.post("/run")
+
+    assert "上次更新：2026-12-10 09:30:00" in client.get("/jobs").text
 
 
 def test_jobs_page_defaults_and_table(client: TestClient, store: Store) -> None:
     page = client.get("/jobs")
-    assert "ashby:baseten" in page.text
+    assert "從公司名單找" in page.text
+    assert "會從名單裡啟用的 2 家公司抓" in page.text
+    assert 'name="boards"' not in page.text
     assert "針對這則改履歷" not in page.text
     client.post(
         "/jobs/manual",
@@ -625,27 +757,8 @@ def test_company_option_is_escaped(client: TestClient, store: Store) -> None:
     assert '<option value="&lt;script&gt;alert(2)&lt;/script&gt;"' in page
 
 
-def test_refresh_without_a_previous_fetch_is_an_error(store: Store, tmp_path: Path, rec: Recorder):
-    calls: list[tuple[str, str]] = []
-
-    def fetcher(source: str, board: str) -> list[Job]:
-        calls.append((source, board))
-        return []
-
-    client = make_client(store, tmp_path, rec, fetcher=fetcher)
-    page = client.get("/jobs").text
-    assert "還沒有從看板找過職缺。" in page
-    assert "更新職缺" not in page
-    assert "上次更新" not in page
-    response = client.post("/jobs/refresh")
-    assert response.status_code == 400
-    assert "還沒有從看板找過職缺，請先用「從看板找」。" in response.text
-    assert calls == []
-    assert store.get_meta("last_fetch") is None
-
-
 def test_fetch_records_settings_and_refresh_reuses_them(
-    store: Store, tmp_path: Path, rec: Recorder
+    store: Store, tmp_path: Path, rec: Recorder, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     calls: list[tuple[str, str]] = []
 
@@ -662,40 +775,39 @@ def test_fetch_records_settings_and_refresh_reuses_them(
             Job(id=f"{source}:{board}:ny", source="greenhouse", company=board, title="Eng in NY"),
         ]
 
-    client = make_client(store, tmp_path, rec, fetcher=fetcher)
-    client.post(
-        "/jobs/fetch",
-        data={"boards": "lever:zoox\ngreenhouse:good", "california": "on", "keyword": " eng "},
-    )
-    saved = json.loads(store.get_meta("last_fetch") or "null")
-    at = saved.pop("at")
-    assert saved == {
-        "boards": "lever:zoox\ngreenhouse:good",
+    seed = [
+        Company(source="lever", board="zoox", name="Zoox"),
+        Company(source="greenhouse", board="good", name="Good Co"),
+    ]
+    client = make_client(store, tmp_path, rec, fetcher=fetcher, seed=seed)
+    assert "上次更新" not in client.get("/jobs").text
+    monkeypatch.setattr(web_app, "_now", lambda: "2020-01-01T08:30:00")
+    client.post("/jobs/fetch", data={"california": "on", "keyword": " eng "})
+    assert json.loads(store.get_meta("last_fetch") or "null") == {
         "california": True,
         "remote": False,
         "sponsorship": False,
         "keyword": " eng ",
+        "at": "2020-01-01T08:30:00",
     }
-    assert datetime.fromisoformat(at).isoformat(timespec="seconds") == at
-    assert calls == [("lever", "zoox"), ("greenhouse", "good")]
+    assert sorted(calls) == [("greenhouse", "good"), ("lever", "zoox")]
 
-    store.set_meta("last_fetch", json.dumps({**saved, "at": "2020-01-01T08:30:00"}))
     page = client.get("/jobs").text
     assert "上次更新：2020-01-01 08:30:00" in page
     assert 'action="/jobs/refresh"' in page
     assert "更新職缺" in page
-    assert "lever:zoox" in page
     assert 'name="keyword" value=" eng "' in page
     assert re.search(r'<input type="checkbox" name="california"[^>]*checked', page)
     assert not re.search(r'<input type="checkbox" name="remote"[^>]*checked', page)
 
     calls.clear()
+    monkeypatch.setattr(web_app, "_now", lambda: "2020-01-02T09:00:00")
     refreshed = client.post("/jobs/refresh")
     assert refreshed.status_code == 200
-    assert calls == [("lever", "zoox"), ("greenhouse", "good")]
-    assert "這次從看板讀到 4 則，符合條件並存下 2 則" in refreshed.text
-    assert "上次更新：2020-01-01" not in refreshed.text
-    assert json.loads(store.get_meta("last_fetch") or "null")["at"] != "2020-01-01T08:30:00"
+    assert sorted(calls) == [("greenhouse", "good"), ("lever", "zoox")]
+    assert "這次從公司名單讀到 4 則，符合條件並存下 2 則" in refreshed.text
+    assert "上次更新：2020-01-02 09:00:00" in refreshed.text
+    assert json.loads(store.get_meta("last_fetch") or "null")["at"] == "2020-01-02T09:00:00"
     assert len(store.list_jobs()) == 2
 
 
@@ -703,12 +815,16 @@ def test_failed_fetch_does_not_replace_the_last_settings(
     store: Store, tmp_path: Path, rec: Recorder
 ) -> None:
     client = make_client(store, tmp_path, rec, fetcher=lambda source, board: [])
-    client.post("/jobs/fetch", data={"boards": "# 只有註解"})
+    for company in SEED:
+        store.set_company_enabled(company.source, company.board, False)
+    client.post("/jobs/fetch", data={"california": "on"})
     assert store.get_meta("last_fetch") is None
-    client.post("/jobs/fetch", data={"boards": "lever:zoox"})
+    store.set_company_enabled("lever", "beta", True)
+    client.post("/jobs/fetch", data={"california": "on"})
     before = store.get_meta("last_fetch")
     assert before is not None
-    client.post("/jobs/fetch", data={"boards": "# 只有註解"})
+    store.set_company_enabled("lever", "beta", False)
+    client.post("/jobs/fetch", data={"remote": "on"})
     assert store.get_meta("last_fetch") == before
 
 
@@ -2363,7 +2479,7 @@ RUN_JOBS = [
 
 
 def run_fetcher(source: str, board: str) -> list[Job]:
-    """預設有 17 個看板；只讓 baseten 有職缺，數字才好算。"""
+    """只讓 baseten 有職缺，數字才好算。"""
     return list(RUN_JOBS) if board == "baseten" else []
 
 
@@ -2378,7 +2494,8 @@ def ready_store(store: Store) -> Store:
 
 
 def run_client(store: Store, tmp_path: Path, rec: Recorder, **options) -> TestClient:
-    options = {"fetcher": run_fetcher, "spawn": inline} | options
+    baseten = Company(source="ashby", board="baseten", name="Baseten")
+    options = {"fetcher": run_fetcher, "spawn": inline, "seed": [baseten]} | options
     return make_client(ready_store(store), tmp_path, rec, **options)
 
 
@@ -2412,7 +2529,7 @@ def test_run_shows_passed_jobs_blocked_jobs_and_review_links(
     assert str(page.url).endswith("/run")
     summary = re.search(r'<div class="banner ok" id="run-done">(.*?)</div>', page.text, re.S)
     assert summary and " ".join(summary[1].split()) == (
-        "看板抓回 5 則，符合條件 5 則，進粗篩 5 則，通過 2 則。"
+        "公司名單抓回 5 則，符合條件 5 則，進粗篩 5 則，通過 2 則。"
     )
     assert "通過的職缺（2 則）" in page.text
     apps = {a.job_id: a.id for a in store.list_applications()}
@@ -2591,7 +2708,7 @@ def test_running_page_shows_the_stage_and_the_numbers_known_so_far(
     page = client.get("/run").text
 
     assert "正在打分（共 4 則）" in page
-    assert "看板抓回 12 則" in page
+    assert "公司名單抓回 12 則" in page
     assert "符合條件 9 則" in page
 
 
@@ -2636,7 +2753,7 @@ def test_failed_run_shows_the_reason_and_a_retry_button(
 def test_idle_run_page_explains_and_offers_the_start_button(client: TestClient) -> None:
     page = client.get("/run").text
 
-    assert "依序抓看板職缺、粗篩、請模型打分" in page
+    assert "依序從公司名單抓職缺、粗篩、請模型打分" in page
     assert re.search(r'<form method="post" action="/run">\s*<button[^>]*>找適合我的職缺', page)
 
 
@@ -2664,14 +2781,7 @@ def test_run_without_a_last_fetch_asks_for_sponsorship(
 
     client.post("/run")
 
-    assert seen == [
-        {
-            "boards": "\n".join(f"{s}:{b}" for s, b in DEFAULT_BOARDS),
-            "california": True,
-            "remote": True,
-            "sponsorship": True,
-        }
-    ]
+    assert seen == [{"california": True, "remote": True, "sponsorship": True}]
 
 
 def test_run_reuses_the_settings_of_the_last_fetch_including_an_unticked_box(
@@ -2682,16 +2792,11 @@ def test_run_reuses_the_settings_of_the_last_fetch_including_an_unticked_box(
         pipeline, "run_once", lambda store, **kwargs: seen.append(kwargs["settings"])
     )
     client = run_client(store, tmp_path, rec)
-    client.post(
-        "/jobs/fetch",
-        data={"boards": "lever:acme", "california": "on", "remote": "on", "keyword": "x"},
-    )
+    client.post("/jobs/fetch", data={"california": "on", "remote": "on", "keyword": "x"})
 
     client.post("/run")
 
-    assert seen == [
-        {"boards": "lever:acme", "california": True, "remote": True, "sponsorship": False}
-    ]
+    assert seen == [{"california": True, "remote": True, "sponsorship": False}]
 
 
 def test_texts_from_jobs_and_the_model_are_escaped_on_the_run_page(
@@ -2714,3 +2819,371 @@ def test_texts_from_jobs_and_the_model_are_escaped_on_the_run_page(
     assert "<b>Evil" not in page and "&lt;b&gt;Evil" in page
     assert "<img src=x" not in page and "&lt;img src=x" in page
     assert "<i>gap" not in page and "&lt;i&gt;gap" in page
+
+
+# ---- 公司名單頁、更新職缺、過期提醒 ----
+
+NOW = "2026-12-10T10:00:00"
+SAME_CODE = [
+    Company(source="greenhouse", board="acme", name="Acme Robotics"),
+    Company(source="lever", board="acme", name="Acme Robotics"),
+]
+TAGGED = [
+    Company(source="greenhouse", board="acme", name="Acme Robotics", tags=["ai"]),
+    Company(source="lever", board="beta", name="Beta Labs", tags=["ai"]),
+    Company(source="ashby", board="gamma", name="Gamma Works"),
+]
+
+
+def companies_table(html: str) -> str:
+    found = re.search(r'<table class="companies">(.*?)</table>', html, re.S)
+    assert found, "公司名單頁沒有 table.companies"
+    return found[1]
+
+
+def listed_codes(html: str) -> set[str]:
+    """公司名單表格裡列出的「來源:代號」。"""
+    return set(re.findall(r"(?:greenhouse|lever|ashby):[A-Za-z0-9._-]+", companies_table(html)))
+
+
+def enabled_codes(store: Store) -> set[str]:
+    return {f"{c.source}:{c.board}" for c in store.list_companies() if c.enabled}
+
+
+def mark_fetched(store: Store, at: str) -> None:
+    for company in store.list_companies():
+        store.record_fetch(company.source, company.board, at=at, job_count=1)
+
+
+def test_companies_page_lists_every_company_with_the_enabled_count(
+    store: Store, tmp_path: Path, rec: Recorder
+) -> None:
+    client = make_client(store, tmp_path, rec, seed=TAGGED)
+    store.set_company_enabled("ashby", "gamma", False)
+
+    page = client.get("/companies")
+
+    assert page.status_code == 200
+    assert "啟用 2 家／共 3 家" in page.text
+    assert listed_codes(page.text) == {"greenhouse:acme", "lever:beta", "ashby:gamma"}
+    assert "還沒抓過" in page.text
+
+
+def test_companies_page_shows_the_last_fetch_result(
+    store: Store, tmp_path: Path, rec: Recorder
+) -> None:
+    client = make_client(store, tmp_path, rec)
+    store.record_fetch("greenhouse", "acme", at="2026-12-09T08:15:00", job_count=7)
+    store.record_fetch("lever", "beta", at="2026-12-09T08:15:00", error="lever:beta 回應 HTTP 404")
+
+    table = companies_table(client.get("/companies").text)
+
+    assert "2026-12-09 08:15:00" in table
+    assert ">7<" in table.replace(" ", "").replace("\n", "")
+    assert "lever:beta 回應 HTTP 404" in table
+
+
+def test_search_ignores_case_and_covers_name_code_and_tags(
+    store: Store, tmp_path: Path, rec: Recorder
+) -> None:
+    seed = [
+        Company(source="greenhouse", board="alpha1", name="Nimbus Cloud"),
+        Company(source="lever", board="bravo2", name="Other Co"),
+        Company(source="ashby", board="charlie3", name="Third Co", tags=["Fintech"]),
+    ]
+    client = make_client(store, tmp_path, rec, seed=seed)
+
+    def found(q: str) -> set[str]:
+        return listed_codes(client.get("/companies", params={"q": q}).text)
+
+    assert found("NIMBUS") == {"greenhouse:alpha1"}
+    assert found("BRAVO2") == {"lever:bravo2"}
+    assert found("fintech") == {"ashby:charlie3"}
+    assert found("FinTech") == {"ashby:charlie3"}
+
+
+def test_only_filter_lists_just_the_enabled_or_the_disabled(
+    store: Store, tmp_path: Path, rec: Recorder
+) -> None:
+    client = make_client(store, tmp_path, rec)
+    store.set_company_enabled("lever", "beta", False)
+
+    disabled = client.get("/companies", params={"only": "disabled"}).text
+    enabled = client.get("/companies", params={"only": "enabled"}).text
+
+    assert listed_codes(disabled) == {"lever:beta"}
+    assert listed_codes(enabled) == {"greenhouse:acme"}
+    assert listed_codes(client.get("/companies").text) == {"greenhouse:acme", "lever:beta"}
+
+
+def test_toggle_disables_only_the_named_company_even_with_the_same_code(
+    store: Store, tmp_path: Path, rec: Recorder
+) -> None:
+    client = make_client(store, tmp_path, rec, seed=SAME_CODE)
+
+    response = client.post(
+        "/companies/toggle",
+        data={"source": "greenhouse", "board": "acme", "enabled": "0", "q": "", "only": ""},
+        follow_redirects=False,
+    )
+
+    assert response.status_code == 303
+    assert enabled_codes(store) == {"lever:acme"}
+    client.post(
+        "/companies/toggle",
+        data={"source": "greenhouse", "board": "acme", "enabled": "1", "q": "", "only": ""},
+    )
+    assert enabled_codes(store) == {"greenhouse:acme", "lever:acme"}
+
+
+def test_toggle_goes_back_to_the_list_keeping_the_search(
+    store: Store, tmp_path: Path, rec: Recorder
+) -> None:
+    client = make_client(store, tmp_path, rec)
+
+    response = client.post(
+        "/companies/toggle",
+        data={
+            "source": "lever",
+            "board": "beta",
+            "enabled": "0",
+            "q": "labs",
+            "only": "enabled",
+        },
+        follow_redirects=False,
+    )
+
+    target = urlparse(response.headers["location"])
+    assert target.path == "/companies"
+    assert parse_qs(target.query) == {"q": ["labs"], "only": ["enabled"]}
+
+
+def test_toggle_of_an_unknown_company_is_a_user_error(
+    store: Store, tmp_path: Path, rec: Recorder
+) -> None:
+    client = make_client(store, tmp_path, rec)
+
+    response = client.post(
+        "/companies/toggle", data={"source": "lever", "board": "nobody", "enabled": "0"}
+    )
+
+    assert response.status_code == 400
+    assert enabled_codes(store) == {"greenhouse:acme", "lever:beta"}
+
+
+def test_a_disabled_company_is_not_fetched_by_the_next_refresh(
+    store: Store, tmp_path: Path, rec: Recorder
+) -> None:
+    calls: list[tuple[str, str]] = []
+    client = make_client(store, tmp_path, rec, fetcher=one_job_each(calls))
+    client.post("/companies/toggle", data={"source": "lever", "board": "beta", "enabled": "0"})
+
+    client.post("/jobs/refresh")
+
+    assert calls == [("greenhouse", "acme")]
+
+
+def test_bulk_changes_only_the_companies_the_search_finds(
+    store: Store, tmp_path: Path, rec: Recorder
+) -> None:
+    client = make_client(store, tmp_path, rec, seed=TAGGED)
+    assert "把這 2 家全部停用" in client.get("/companies", params={"q": "ai"}).text
+
+    response = client.post(
+        "/companies/bulk",
+        data={"q": "ai", "only": "", "enabled": "0"},
+        follow_redirects=False,
+    )
+
+    assert response.status_code == 303
+    assert enabled_codes(store) == {"ashby:gamma"}
+    assert "把這 2 家全部啟用" in client.get("/companies", params={"q": "ai"}).text
+
+
+def test_bulk_without_conditions_changes_every_company(
+    store: Store, tmp_path: Path, rec: Recorder
+) -> None:
+    client = make_client(store, tmp_path, rec, seed=TAGGED)
+    assert "把這 3 家全部停用" in client.get("/companies").text
+
+    client.post("/companies/bulk", data={"q": "", "only": "", "enabled": "0"})
+
+    assert enabled_codes(store) == set()
+    assert "啟用 0 家／共 3 家" in client.get("/companies").text
+    client.post("/companies/bulk", data={"q": "", "only": "", "enabled": "1"})
+    assert len(enabled_codes(store)) == 3
+
+
+def test_add_company_saves_it_and_goes_to_the_list_filtered_by_its_code(
+    store: Store, tmp_path: Path, rec: Recorder
+) -> None:
+    client = make_client(store, tmp_path, rec)
+
+    response = client.post(
+        "/companies",
+        data={"source": "ashby", "board": "newco", "name": "New Co", "tags": "ai, robotics"},
+        follow_redirects=False,
+    )
+
+    assert response.status_code == 303
+    target = urlparse(response.headers["location"])
+    assert (target.path, parse_qs(target.query)) == ("/companies", {"q": ["newco"]})
+    added = next(c for c in store.list_companies() if c.board == "newco")
+    assert (added.source, added.name, added.tags, added.enabled) == (
+        "ashby",
+        "New Co",
+        ["ai", "robotics"],
+        True,
+    )
+
+
+def test_add_company_without_a_name_uses_the_capitalised_code(
+    store: Store, tmp_path: Path, rec: Recorder
+) -> None:
+    client = make_client(store, tmp_path, rec)
+
+    client.post("/companies", data={"source": "lever", "board": "newco", "name": "  ", "tags": ""})
+
+    added = next(c for c in store.list_companies() if c.board == "newco")
+    assert (added.name, added.tags) == ("Newco", [])
+
+
+@pytest.mark.parametrize(
+    ("source", "board"),
+    [("greenhouse", "a/b"), ("greenhouse", "a b"), ("workday", "okay")],
+)
+def test_add_company_rejects_a_bad_code_or_source(
+    store: Store, tmp_path: Path, rec: Recorder, source: str, board: str
+) -> None:
+    client = make_client(store, tmp_path, rec)
+
+    response = client.post(
+        "/companies", data={"source": source, "board": board, "name": "Odd", "tags": ""}
+    )
+
+    assert response.status_code == 400
+    assert len(store.list_companies()) == 2
+    assert "英數" in response.text
+    assert f'value="{board}"' in response.text
+    assert 'value="Odd"' in response.text
+
+
+def test_adding_an_existing_company_renames_it_but_keeps_the_fetch_record(
+    store: Store, tmp_path: Path, rec: Recorder
+) -> None:
+    client = make_client(store, tmp_path, rec)
+    store.record_fetch("greenhouse", "acme", at="2026-12-09T08:15:00", job_count=7)
+
+    client.post(
+        "/companies",
+        data={"source": "greenhouse", "board": "acme", "name": "Acme Renamed", "tags": "x"},
+    )
+
+    acme = next(c for c in store.list_companies() if c.board == "acme")
+    assert (acme.name, acme.tags) == ("Acme Renamed", ["x"])
+    assert (acme.fetched_at, acme.job_count) == ("2026-12-09T08:15:00", 7)
+    assert len(store.list_companies()) == 2
+
+
+def test_adding_a_disabled_company_enables_it_again(
+    store: Store, tmp_path: Path, rec: Recorder
+) -> None:
+    client = make_client(store, tmp_path, rec)
+    store.set_company_enabled("greenhouse", "acme", False)
+
+    client.post(
+        "/companies",
+        data={"source": "greenhouse", "board": "acme", "name": "Acme Robotics", "tags": ""},
+    )
+
+    assert enabled_codes(store) == {"greenhouse:acme", "lever:beta"}
+
+
+def test_company_names_are_escaped_on_the_companies_page(
+    store: Store, tmp_path: Path, rec: Recorder
+) -> None:
+    client = make_client(store, tmp_path, rec)
+
+    page = client.post(
+        "/companies",
+        data={"source": "greenhouse", "board": "evil", "name": "<b>x</b>", "tags": ""},
+    )
+
+    assert page.status_code == 200
+    assert "&lt;b&gt;" in page.text
+    assert "<b>x</b>" not in page.text
+
+
+def test_stale_means_never_updated_or_more_than_a_day_old() -> None:
+    stale = web_app._stale
+
+    assert stale(None, NOW) is True
+    assert stale("2026-12-09T09:00:00", NOW) is True  # 25 小時前
+    assert stale("2026-12-09T10:00:00", NOW) is False  # 剛好 24 小時
+    assert stale("2026-12-10T09:00:00", NOW) is False  # 1 小時前
+
+
+@pytest.mark.parametrize("path", ["/", "/jobs", "/run"])
+def test_stale_reminder_shows_only_when_the_jobs_are_old(
+    store: Store, tmp_path: Path, rec: Recorder, monkeypatch: pytest.MonkeyPatch, path: str
+) -> None:
+    monkeypatch.setattr(web_app, "_now", lambda: NOW)
+    client = make_client(store, tmp_path, rec)
+    pipeline.save_state(store, RunState(status="done"))
+
+    never = client.get(path).text
+    mark_fetched(store, "2026-12-09T09:00:00")
+    old = client.get(path).text
+    mark_fetched(store, "2026-12-10T09:00:00")
+    fresh = client.get(path).text
+
+    assert 'id="stale"' in never
+    assert 'id="stale"' in old
+    assert 'id="stale"' not in fresh
+    assert "職缺資料超過一天沒更新" in never
+
+
+def test_home_shows_the_company_count_and_a_link_to_manage_them(
+    store: Store, tmp_path: Path, rec: Recorder
+) -> None:
+    client = make_client(store, tmp_path, rec)
+    store.set_company_enabled("lever", "beta", False)
+
+    home = client.get("/").text
+
+    assert "公司名單：啟用 1 家／共 2 家" in home
+    assert re.search(r'<a [^>]*href="/companies"[^>]*>管理公司名單</a>', home)
+
+
+def test_jobs_page_links_to_the_companies_page_and_warns_while_busy(
+    client: TestClient,
+) -> None:
+    page = client.get("/jobs").text
+
+    assert re.search(r'<a [^>]*href="/companies"[^>]*>管理公司名單</a>', page)
+    assert "處理中，公司多的時候可能要一兩分鐘" in page
+
+
+@pytest.mark.parametrize("with_resume", [False, True])
+def test_home_refresh_button_fetches_and_then_shows_the_update_time(
+    store: Store, tmp_path: Path, rec: Recorder, with_resume: bool
+) -> None:
+    calls: list[tuple[str, str]] = []
+    client = make_client(store, tmp_path, rec, fetcher=one_job_each(calls))
+    if with_resume:
+        store.save_resume(RESUME)
+        store.save_outline(RUN_OUTLINE)
+
+    before = client.get("/").text
+    assert re.search(r'<form method="post" action="/jobs/refresh"[^>]*data-busy-text="', before)
+    assert "更新職缺" in before
+    assert "職缺還沒更新過" in before
+    assert "上次更新：" not in before
+    assert "處理中，公司多的時候可能要一兩分鐘" in before
+
+    client.post("/jobs/refresh")
+
+    assert sorted(calls) == [("greenhouse", "acme"), ("lever", "beta")]
+    after = client.get("/").text
+    assert "上次更新：" in after
+    assert "職缺還沒更新過" not in after

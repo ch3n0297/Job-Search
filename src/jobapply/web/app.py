@@ -8,12 +8,11 @@ import re
 import threading
 import uuid
 from collections.abc import Callable
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Annotated, Any, Literal
 from urllib.parse import urlencode
 
-import httpx
 from fastapi import FastAPI, File, Form, Request, UploadFile
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse, Response
@@ -24,23 +23,22 @@ from pypdf import PdfReader
 from pypdf.errors import PyPdfError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from jobapply import companies as company_list
 from jobapply import fill as fill_mod
 from jobapply import guard, jobs, match, outline, pipeline, render, resume_import, tailor
-from jobapply.boards import DEFAULT_BOARDS, parse_boards
+from jobapply.companies import Fetcher
 from jobapply.fill import FillReport, Profile
 from jobapply.llm import LLM, LLMError
-from jobapply.models import Application, Edit, Job, Pending, RunState
-from jobapply.pipeline import Fetcher
+from jobapply.models import Application, Company, Edit, Job, Pending, RunState
 from jobapply.resume_md import facts_text, parse
 from jobapply.store import Store
 
 _HERE = Path(__file__).parent
 _PAGE_SIZE = 20
 _SPONSORSHIPS = ("yes", "no", "unknown")
-_FETCH_KEYS = ("boards", "california", "remote", "sponsorship", "keyword")
-_RUN_KEYS = ("boards", "california", "remote", "sponsorship")
+_FETCH_KEYS = ("california", "remote", "sponsorship", "keyword")
+_RUN_KEYS = ("california", "remote", "sponsorship")
 _FETCH_DEFAULTS: dict[str, Any] = {
-    "boards": "\n".join(f"{source}:{board}" for source, board in DEFAULT_BOARDS),
     "california": True,
     "remote": True,
     "sponsorship": True,
@@ -57,6 +55,8 @@ _PROGRESS = {
 _BIG_STEPS = (3, 4, 5)
 _STEP_LABELS = ["公版履歷", "職缺", "確認修改", "產生 PDF", "填申請表"]
 _NEED_RESUME = "請先在步驟一存好公版履歷"
+_STALE_TEXT = "職缺資料超過一天沒更新（或還沒更新過），挑職缺改履歷之前建議先按『更新職缺』。"
+_BAD_COMPANY = "公司代號只能用英數、點、底線、連字號，來源要是 greenhouse、lever、ashby 其中一個。"
 _HARD_VIOLATION = "這條修改加進了你履歷裡沒有的內容，不能接受"
 
 PdfRenderer = Callable[[str, Path], Path]
@@ -93,6 +93,30 @@ def spawn_thread(task: Callable[[], None]) -> None:
 
 def _now() -> str:
     return datetime.now().isoformat(timespec="seconds")
+
+
+def _stale(last: str | None, now: str) -> bool:
+    """職缺從沒更新過、或上次更新比現在早超過 24 小時（剛好 24 小時不算）。"""
+    if last is None:
+        return True
+    return datetime.fromisoformat(now) - datetime.fromisoformat(last) > timedelta(hours=24)
+
+
+def _filter_companies(companies: list[Company], q: str, only: str) -> list[Company]:
+    """關鍵字不分大小寫，比對名稱、代號、標籤任一；only 是 enabled／disabled，其他值當作沒填。"""
+    needle = q.strip().lower()
+    return [
+        c
+        for c in companies
+        if (not needle or any(needle in f.lower() for f in (c.name, c.board, *c.tags)))
+        and (only != "enabled" or c.enabled)
+        and (only != "disabled" or not c.enabled)
+    ]
+
+
+def _companies_url(q: str, only: str) -> str:
+    kept = {key: value for key, value in (("q", q), ("only", only)) if value}
+    return "/companies?" + urlencode(kept) if kept else "/companies"
 
 
 def _describe(exc: Exception) -> tuple[str, int]:
@@ -297,7 +321,9 @@ def create_app(
     filler: Filler | None = None,
     screen_llm: LLM | None = None,
     spawn: Spawn = spawn_thread,
+    seed: list[Company] | None = None,
 ) -> FastAPI:
+    store.seed_companies(company_list.load_seed() if seed is None else seed)
     run_filler = filler or default_filler
     screener = screen_llm or llm
     run_lock = threading.Lock()
@@ -341,6 +367,35 @@ def create_app(
             for n, label in enumerate(_STEP_LABELS, 1)
         ]
 
+    def freshness() -> dict[str, Any]:
+        """首頁、職缺頁、結果頁共用：職缺上次更新的時間，和要不要提醒先更新。"""
+        last = store.last_fetched_at()
+        return {
+            "last_fetch_at": (last or "").replace("T", " ") or None,
+            "stale_text": _STALE_TEXT if _stale(last, _now()) else None,
+        }
+
+    def companies_page(
+        request: Request,
+        q: str = "",
+        only: str = "",
+        form: dict[str, Any] | None = None,
+        error: str | None = None,
+        status: int = 200,
+    ) -> Response:
+        everyone = store.list_companies()
+        shown = _filter_companies(everyone, q, only)
+        context = {
+            "error": error,
+            "companies": shown,
+            "enabled_count": sum(c.enabled for c in everyone),
+            "total": len(everyone),
+            "q": q.strip(),
+            "only": only if only in ("enabled", "disabled") else "",
+            "form": {"source": "greenhouse", "board": "", "name": "", "tags": ""} | (form or {}),
+        }
+        return show(request, "companies.html", 0, context, status)
+
     def home_page(request: Request, error: str | None = None, status: int = 200) -> Response:
         resume = store.get_resume()
         saved_jobs = store.list_jobs()
@@ -361,8 +416,11 @@ def create_app(
             step = {"label": "繼續最近一份申請", "href": f"/applications/{rows[0]['id']}"}
         else:
             step = {"label": "下一步：找一則職缺", "href": "/jobs"}
-        context = {
+        companies = store.list_companies()
+        context = freshness() | {
             "error": error,
+            "enabled_count": sum(c.enabled for c in companies),
+            "company_total": len(companies),
             "has_resume": resume is not None,
             "job_count": len(saved_jobs),
             "applications": rows,
@@ -385,7 +443,7 @@ def create_app(
             for score in match.rank(store.list_matches())
             if state.status == "done" and score.job_id in by_id
         ]
-        context = {
+        context = freshness() | {
             "state": state,
             "passed": [row for row in rows if row["score"].passed],
             "blocked": [row for row in rows if not row["score"].passed],
@@ -474,7 +532,7 @@ def create_app(
             kept = {key: value for key, value in filters.items() if value}
             return "/jobs?" + urlencode(kept | {"page": number})
 
-        context = {
+        context = freshness() | {
             "error": error,
             "fetch_result": fetch_result,
             "form": defaults | previous | (form or {}),
@@ -487,7 +545,7 @@ def create_app(
             "pages": pages,
             "prev_href": page_href(page - 1) if page > 1 else None,
             "next_href": page_href(page + 1) if page < pages else None,
-            "last_fetch_at": last["at"].replace("T", " ") if last else None,
+            "company_count": len(store.list_companies(enabled_only=True)),
             "has_resume": store.get_resume() is not None,
         }
         return show(request, "jobs.html", 2, context, status)
@@ -550,6 +608,9 @@ def create_app(
                 error=message,
                 status=status,
             )
+        if path.startswith("/companies"):
+            kept = {key: extra.pop(key, "") for key in ("q", "only")}
+            return companies_page(request, **kept, form=extra, error=message, status=status)
         if path.startswith("/jobs") or path == "/applications":
             return jobs_page(request, form=extra, error=message, status=status)
         item = store.get_application(found[1]) if found else None
@@ -712,6 +773,55 @@ def create_app(
             store.clear_pending()
         return redirect("/resume?saved=1")
 
+    @app.get("/companies")
+    def companies_view(request: Request, q: str = "", only: str = "") -> Response:
+        return companies_page(request, q=q, only=only)
+
+    @app.post("/companies/toggle")
+    def company_toggle(
+        source: Annotated[str, Form()],
+        board: Annotated[str, Form()],
+        enabled: Annotated[Literal["0", "1"], Form()],
+        q: Annotated[str, Form()] = "",
+        only: Annotated[str, Form()] = "",
+    ) -> Response:
+        if not store.set_company_enabled(source, board, enabled == "1"):
+            raise UserError("找不到這家公司。", q=q, only=only)
+        return redirect(_companies_url(q, only))
+
+    @app.post("/companies/bulk")
+    def company_bulk(
+        enabled: Annotated[Literal["0", "1"], Form()],
+        q: Annotated[str, Form()] = "",
+        only: Annotated[str, Form()] = "",
+    ) -> Response:
+        for company in _filter_companies(store.list_companies(), q, only):
+            store.set_company_enabled(company.source, company.board, enabled == "1")
+        return redirect(_companies_url(q, only))
+
+    @app.post("/companies")
+    def company_add(
+        source: Annotated[str, Form()],
+        board: Annotated[str, Form()],
+        name: Annotated[str, Form()] = "",
+        tags: Annotated[str, Form()] = "",
+    ) -> Response:
+        fields = {"source": source, "board": board, "name": name, "tags": tags}
+        code = board.strip()
+        try:
+            company = Company.model_validate(
+                {
+                    "source": source,
+                    "board": code,
+                    "name": name.strip() or code[:1].upper() + code[1:],
+                    "tags": [tag.strip() for tag in tags.split(",") if tag.strip()],
+                }
+            )
+        except ValueError as exc:
+            raise UserError(_BAD_COMPANY, **fields) from exc
+        store.save_company(company)
+        return redirect(_companies_url(company.board, ""))
+
     @app.get("/jobs")
     def jobs_form(
         request: Request,
@@ -731,17 +841,10 @@ def create_app(
         )
 
     def fetch_and_save(form: dict[str, Any]) -> dict[str, Any]:
-        """照這組設定從看板抓職缺、存下符合的，並記下設定與時間給「更新職缺」用。"""
-        pairs = parse_boards(form["boards"])
-        if not pairs:
-            raise UserError("請至少填一個看板，格式是「來源:代號」，如 greenhouse:vercel。", **form)
-        found: list[Job] = []
-        failures: list[tuple[str, str]] = []
-        for source, board in pairs:
-            try:
-                found.extend(fetcher(source, board))
-            except (jobs.JobSourceError, ValueError, httpx.HTTPError) as exc:
-                failures.append((f"{source}:{board}", str(exc) or type(exc).__name__))
+        """照這組條件從公司表裡啟用的公司抓職缺、存下符合的，並記下條件與時間給「更新職缺」用。"""
+        if not store.list_companies(enabled_only=True):
+            raise UserError("沒有啟用的公司。", **form)
+        found, failures = company_list.fetch_all(store, fetcher, _now)
         kept = jobs.filter_jobs(
             found,
             california=form["california"],
@@ -750,21 +853,18 @@ def create_app(
             keyword=form["keyword"].strip(),
         )
         saved = store.upsert_jobs(kept)
-        at = datetime.now().isoformat(timespec="seconds")
-        store.set_meta("last_fetch", json.dumps(form | {"at": at}))
+        store.set_meta("last_fetch", json.dumps(form | {"at": _now()}))
         return {"saved": saved, "fetched": len(found), "failures": failures}
 
     @app.post("/jobs/fetch")
     def jobs_fetch(
         request: Request,
-        boards: Annotated[str, Form()] = "",
         california: Annotated[bool, Form()] = False,
         remote: Annotated[bool, Form()] = False,
         sponsorship: Annotated[bool, Form()] = False,
         keyword: Annotated[str, Form()] = "",
     ) -> Response:
         form = {
-            "boards": boards,
             "california": california,
             "remote": remote,
             "sponsorship": sponsorship,
@@ -774,9 +874,7 @@ def create_app(
 
     @app.post("/jobs/refresh")
     def jobs_refresh(request: Request) -> Response:
-        last = load_last_fetch()
-        if last is None:
-            raise UserError("還沒有從看板找過職缺，請先用「從看板找」。")
+        last = load_last_fetch() or _FETCH_DEFAULTS
         form = {key: last[key] for key in _FETCH_KEYS}
         return jobs_page(request, fetch_result=fetch_and_save(form), form=form)
 

@@ -5,13 +5,21 @@
   <li>公版履歷：{% if has_resume %}已儲存{% else %}還沒有{% endif %}</li>
   <li>已存職缺：{{ job_count }} 則</li>
   <li>申請：{{ applications|length }} 份</li>
+  <li>公司名單：啟用 {{ enabled_count }} 家／共 {{ company_total }} 家 <a href="/companies">管理公司名單</a></li>
 </ul>
+{% if stale_text %}
+<div class="banner warn" id="stale">{{ stale_text }}</div>
+{% endif %}
+<form method="post" action="/jobs/refresh" class="refresh" data-busy-text="處理中，公司多的時候可能要一兩分鐘…">
+  <span class="muted">{% if last_fetch_at %}職缺上次更新：{{ last_fetch_at }}{% else %}職缺還沒更新過{% endif %}</span>
+  <button class="button secondary small" type="submit">更新職缺</button>
+</form>
 {% if can_run %}
 <form method="post" action="/run">
   <button class="button primary" type="submit">找適合我的職缺</button>
   {% if run_link %}<a href="/run">{{ run_link }}</a>{% endif %}
 </form>
-<p class="muted">會從看板抓職缺、請模型打分，再對最適合的幾則各提出一份待你審查的修改；不會自動接受修改，也不會送出任何申請。</p>
+<p class="muted">會從公司名單抓職缺、請模型打分，再對最適合的幾則各提出一份待你審查的修改；不會自動接受修改，也不會送出任何申請。</p>
 {% endif %}
 <p><a class="button {{ 'secondary' if can_run else 'primary' }}" href="{{ next_step.href }}">{{ next_step.label }}</a></p>
 {% if applications %}

@@ -37,19 +37,22 @@
 <section class="card" id="run-running">
   <p><b>{{ state.stage or "準備中" }}</b></p>
   <p class="muted">
-    看板抓回 {{ state.fetched }} 則・符合條件 {{ state.candidates }} 則・進粗篩 {{ state.shortlisted }} 則・已打分 {{ state.scored }} 則
+    公司名單抓回 {{ state.fetched }} 則・符合條件 {{ state.candidates }} 則・進粗篩 {{ state.shortlisted }} 則・已打分 {{ state.scored }} 則
   </p>
   <p class="muted">這一頁每兩秒自己更新；可以離開，之後從首頁回來看。</p>
 </section>
 {% elif state.status == "done" %}
 <div class="banner ok" id="run-done">
-  看板抓回 {{ state.fetched }} 則，符合條件 {{ state.candidates }} 則，進粗篩 {{ state.shortlisted }} 則，通過 {{ state.passed }} 則。
+  公司名單抓回 {{ state.fetched }} 則，符合條件 {{ state.candidates }} 則，進粗篩 {{ state.shortlisted }} 則，通過 {{ state.passed }} 則。
 </div>
 {% if state.failures %}
 <div class="banner warn">
   <p>這幾件沒做成（其他不受影響）：</p>
   <ul>{% for failure in state.failures %}<li>{{ failure }}</li>{% endfor %}</ul>
 </div>
+{% endif %}
+{% if stale_text %}
+<div class="banner warn" id="stale">{{ stale_text }}<a href="/jobs">到職缺頁更新</a></div>
 {% endif %}
 <p class="muted">修改提案都還在「待確認」，由你逐條決定；這裡不會自動接受任何修改。</p>
 
@@ -84,7 +87,7 @@
   <button class="button primary" type="submit">再試一次</button>
 </form>
 {% else %}
-<p>按下面的按鈕，程式會依序抓看板職缺、粗篩、請模型打分，再對最適合的幾則各提出一份待你審查的修改。</p>
+<p>按下面的按鈕，程式會依序從公司名單抓職缺、粗篩、請模型打分，再對最適合的幾則各提出一份待你審查的修改。</p>
 <form method="post" action="/run">
   <button class="button primary" type="submit">找適合我的職缺</button>
 </form>

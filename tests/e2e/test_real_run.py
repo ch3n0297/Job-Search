@@ -33,9 +33,10 @@ def test_offline_run_walks_all_five_steps(tmp_path: Path) -> None:
     assert "Backend Engineer" in transcript
     assert len(list(tmp_path.glob("*.png"))) >= 5
     assert (tmp_path / "resume-tailored.pdf").is_file()
-    # 紀錄檔寫出每個階段的數字。3 個看板、每個 4 則：粗篩全留下，
-    # 每個看板 2 則通過、2 則被擋；通過的 6 則只對前 5 則提案
-    assert "看板抓回 12 則、符合地點與簽證條件 12 則、進粗篩 12 則" in transcript
+    # 紀錄檔寫出每個階段的數字。3 家公司、每家 4 則：粗篩全留下，
+    # 每家 2 則通過、2 則被擋；通過的 6 則只對前 5 則提案
+    assert "抓了 3 家公司、0 家失敗，抓取花了 " in transcript
+    assert "公司名單抓回 12 則、符合地點與簽證條件 12 則、進粗篩 12 則" in transcript
     assert "模型打分 12 則、通過 6 則、新建修改提案 5 份" in transcript
     assert "結果頁通過的清單 6 列" in transcript
     assert "展開「看被擋掉的」：6 列" in transcript

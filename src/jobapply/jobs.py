@@ -160,17 +160,26 @@ def _build(fields: dict[str, Any]) -> Job:
     return Job(sponsorship=detect_sponsorship(description), **fields)
 
 
+def _required_id(item: dict[str, Any]) -> Any:
+    """id 缺少或是 null 時丟 KeyError，讓 fetch 跳過這一則。"""
+    value = item["id"]
+    if value is None:
+        raise KeyError("id")
+    return value
+
+
 def _greenhouse_job(item: dict[str, Any], board: str) -> Job:
-    location = item["location"]["name"]
+    location = (item.get("location") or {}).get("name") or ""
+    url = item.get("absolute_url") or ""
     return _build(
         {
-            "id": f"greenhouse:{board}:{item['id']}",
+            "id": f"greenhouse:{board}:{_required_id(item)}",
             "source": "greenhouse",
             "company": item["company_name"],
             "title": item["title"],
             "location": location,
-            "url": item["absolute_url"],
-            "apply_url": item["absolute_url"],
+            "url": url,
+            "apply_url": url,
             "description": _html_to_text(html.unescape(item.get("content") or "")),
             "remote": "remote" in location.lower(),
         }
@@ -178,22 +187,22 @@ def _greenhouse_job(item: dict[str, Any], board: str) -> Job:
 
 
 def _lever_job(item: dict[str, Any], board: str) -> Job:
-    parts = [item.get("descriptionPlain", "")]
+    parts = [item.get("descriptionPlain") or ""]
     for block in item.get("lists") or []:
-        parts.append(block.get("text", ""))
-        parts.append(_html_to_text(block.get("content", "")))
-    parts.append(item.get("additionalPlain", ""))
+        parts.append(block.get("text") or "")
+        parts.append(_html_to_text(block.get("content") or ""))
+    parts.append(item.get("additionalPlain") or "")
     return _build(
         {
-            "id": f"lever:{board}:{item['id']}",
+            "id": f"lever:{board}:{_required_id(item)}",
             "source": "lever",
             "company": board.capitalize(),
             "title": item["text"],
-            "location": (item.get("categories") or {}).get("location", ""),
-            "url": item.get("hostedUrl", ""),
-            "apply_url": item.get("applyUrl", ""),
+            "location": (item.get("categories") or {}).get("location") or "",
+            "url": item.get("hostedUrl") or "",
+            "apply_url": item.get("applyUrl") or "",
             "description": "\n".join(p for p in parts if p),
-            "remote": str(item.get("workplaceType", "")).lower() == "remote",
+            "remote": (item.get("workplaceType") or "").lower() == "remote",
         }
     )
 
@@ -210,21 +219,21 @@ def _ashby_salary(compensation: dict[str, Any] | None) -> tuple[int | None, int 
 
 
 def _ashby_job(item: dict[str, Any], board: str) -> Job:
-    location = item.get("location", "")
+    location = item.get("location") or ""
     postal = (item.get("address") or {}).get("postalAddress") or {}
     if postal.get("addressRegion"):
         location = f"{location}, {postal['addressRegion']}"
     low, high, text = _ashby_salary(item.get("compensation"))
     return _build(
         {
-            "id": f"ashby:{board}:{item['id']}",
+            "id": f"ashby:{board}:{_required_id(item)}",
             "source": "ashby",
             "company": board.capitalize(),
             "title": item["title"],
             "location": location,
-            "url": item.get("jobUrl", ""),
-            "apply_url": item.get("applyUrl", ""),
-            "description": item.get("descriptionPlain", ""),
+            "url": item.get("jobUrl") or "",
+            "apply_url": item.get("applyUrl") or "",
+            "description": item.get("descriptionPlain") or "",
             "remote": bool(item.get("isRemote")),
             "salary_min": low,
             "salary_max": high,

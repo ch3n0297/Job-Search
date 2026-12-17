@@ -1,49 +1,80 @@
 {% extends "base.html" %}
 {% block head %}{% if state.status == "running" %}<meta http-equiv="refresh" content="2">{% endif %}{% endblock %}
 {% block content %}
-{% macro table(rows) %}
-<table class="matches">
-  <thead>
-    <tr><th>公司</th><th>職稱</th><th>地點</th><th>分數</th><th>理由</th><th>落差</th><th></th></tr>
-  </thead>
-  <tbody>
+{% macro bar(label, score) %}
+<span class="inline-block w-8 h-2 rounded-full bg-base-300 overflow-hidden align-middle" title="{{ label }} {{ score }}"><span class="block h-full {{ 'bg-success' if score >= 4 else ('bg-warning' if score >= 2 else 'bg-error') }}" style="width: {{ score * 20 }}%"></span></span>
+{% endmacro %}
+{% macro matches(rows, first_default=false) %}
+<ul class="matches list-none p-0 m-0 bg-base-100 border border-base-300 rounded-box overflow-hidden">
   {% for row in rows %}
-  <tr>
-    <td>{{ row.job.company }}</td>
-    <td>
-      {% if row.job.url.startswith(("http://", "https://")) %}<a href="{{ row.job.url }}" target="_blank" rel="noopener noreferrer">{{ row.job.title }}</a>{% else %}{{ row.job.title }}{% endif %}
-    </td>
-    <td>{{ row.job.location or "—" }}</td>
-    <td>技能 {{ row.score.skills }}・資歷 {{ row.score.level }}・領域 {{ row.score.domain }}<br><b>總分 {{ row.score.total }}</b></td>
-    <td>{{ row.score.reason }}</td>
-    <td>{{ row.score.gap or "—" }}</td>
-    <td>
+  {% set score = row.score %}
+  <li class="match rise border-b border-base-200 last:border-b-0 {{ 'bg-success/5' if score.passed else '' }}" style="--i: {{ loop.index0 }}" x-data="{ open: false }" {% if first_default and loop.first %}data-pet="default" :data-pet="open ? 'focus' : 'default'"{% else %}:data-pet="open ? 'focus' : null"{% endif %}>
+    <div class="flex items-center gap-2 pr-3 hover:bg-base-200/70">
+      <button type="button" class="match-toggle flex-1 min-w-0 text-left pl-4 pr-1 py-2.5 flex items-center gap-3 cursor-pointer" :aria-expanded="open" aria-expanded="false" @click="open = !open">
+        <span class="match-total badge font-mono w-10 shrink-0 {{ 'badge-success' if score.passed else 'badge-ghost' }}">{{ score.total }}</span>
+        <span class="flex-1 min-w-0 truncate"><span class="match-title font-medium">{{ row.job.title }}</span><span class="match-meta opacity-60 text-sm">・{{ row.job.company }}・{{ row.job.location or "" }}</span></span>
+        <span class="match-bars flex gap-1 shrink-0" role="img" aria-label="技能 {{ score.skills }}・資歷 {{ score.level }}・領域 {{ score.domain }}">
+          {{ bar("技能", score.skills) }}{{ bar("資歷", score.level) }}{{ bar("領域", score.domain) }}
+        </span>
+        <span class="chev opacity-40 shrink-0" :class="open ? 'open' : ''" aria-hidden="true">▸</span>
+      </button>
       {% if row.application %}
-      <a class="button primary small" href="/applications/{{ row.application }}">審查修改</a>
+      <a class="btn btn-primary btn-sm shrink-0 whitespace-nowrap" href="/applications/{{ row.application }}">審查修改</a>
       {% else %}
-      <form method="post" action="/applications" data-busy-text="處理中，大約需要十到三十秒…">
+      <form method="post" action="/applications" class="shrink-0" data-busy-text="處理中，大約需要十到三十秒…">
         <input type="hidden" name="job_id" value="{{ row.job.id }}">
-        <button class="button secondary small" type="submit">針對這則改履歷</button>
+        <button class="btn btn-outline btn-sm whitespace-nowrap" type="submit">針對這則改履歷</button>
       </form>
       {% endif %}
-    </td>
-  </tr>
+    </div>
+    <div class="match-detail" x-show="open" x-cloak x-collapse.duration.250ms>
+      <div class="px-4 pb-4 pl-16 max-[760px]:pl-4 text-sm">
+        <p class="match-scores opacity-70 mb-2">技能 {{ score.skills }}・資歷 {{ score.level }}・領域 {{ score.domain }}・總分 {{ score.total }}</p>
+        <div class="grid grid-cols-2 max-[760px]:grid-cols-1 gap-4">
+          <div class="match-reason rounded-lg bg-success/10 p-3 min-w-0">
+            <div class="font-semibold text-success mb-1">符合的地方</div>
+            <p class="break-words">{{ score.reason }}</p>
+          </div>
+          <div class="match-gap rounded-lg bg-warning/10 p-3 min-w-0">
+            <div class="font-semibold text-warning mb-1">落差</div>
+            <p class="break-words">{{ score.gap or "—" }}</p>
+          </div>
+        </div>
+        {% if row.job.url.startswith(("http://", "https://")) %}
+        <p class="mt-3"><a class="link" href="{{ row.job.url }}" target="_blank" rel="noopener noreferrer">職缺原文 ↗</a></p>
+        {% endif %}
+      </div>
+    </div>
+  </li>
   {% endfor %}
-  </tbody>
-</table>
+</ul>
 {% endmacro %}
-<h1>找適合我的職缺</h1>
 {% if state.status == "running" %}
-<section class="card" id="run-running">
-  <p><b>{{ state.stage or "準備中" }}</b></p>
-  <p class="muted">
+<h1>找適合我的職缺</h1>
+<section class="card bg-base-100 !mt-10" id="run-running" data-plat="run-running" data-pet="default">
+  <p class="flex items-center gap-3"><span class="loading loading-spinner loading-md text-primary" aria-hidden="true"></span><b>{{ state.stage or "準備中" }}</b></p>
+  <p class="text-base-content/65">
     公司名單抓回 {{ state.fetched }} 則・符合條件 {{ state.candidates }} 則・進粗篩 {{ state.shortlisted }} 則・已打分 {{ state.scored }} 則
   </p>
-  <p class="muted">這一頁每兩秒自己更新；可以離開，之後從首頁回來看。</p>
+  <p class="text-base-content/65">這一頁每兩秒自己更新；可以離開，之後從首頁回來看。</p>
 </section>
 {% elif state.status == "done" %}
-<div class="banner ok" id="run-done">
-  公司名單抓回 {{ state.fetched }} 則，符合條件 {{ state.candidates }} 則，進粗篩 {{ state.shortlisted }} 則，通過 {{ state.passed }} 則。
+<div class="flex flex-wrap items-start justify-between gap-x-6 gap-y-2">
+  <div class="min-w-0">
+    <h1>找適合我的職缺</h1>
+    <p class="text-base-content/65">修改提案都還在「待確認」，由你逐條決定；這裡不會自動接受任何修改。</p>
+  </div>
+  <form method="post" action="/run" class="mt-6">
+    <button class="btn btn-outline btn-sm" type="submit">再跑一輪</button>
+  </form>
+</div>
+<div class="stats w-full bg-base-100 border border-base-300 mt-10 mb-3" id="run-done" data-plat="run-stats">
+  {% for key, title, value in [("fetched", "公司名單抓回", state.fetched), ("candidates", "符合條件", state.candidates), ("shortlisted", "進粗篩", state.shortlisted), ("passed", "通過", state.passed)] %}
+  <div class="stat px-3 min-[900px]:px-6" data-stat="{{ key }}">
+    <div class="stat-title">{{ title }}</div>
+    <div class="stat-value text-2xl min-[900px]:text-3xl">{{ value }}</div>
+  </div>
+  {% endfor %}
 </div>
 {% if state.failures %}
 <div class="banner warn">
@@ -54,42 +85,45 @@
 {% if stale_text %}
 <div class="banner warn" id="stale">{{ stale_text }}<a href="/jobs">到職缺頁更新</a></div>
 {% endif %}
-<p class="muted">修改提案都還在「待確認」，由你逐條決定；這裡不會自動接受任何修改。</p>
 
 <h2>通過的職缺（{{ passed|length }} 則）</h2>
 {% if passed %}
-{{ table(passed) }}
+<div id="passed" class="mt-10" data-plat="run-passed">{{ matches(passed, true) }}</div>
 {% else %}
-<p class="muted">這一輪沒有職缺通過。可以看下面被擋掉的，不同意的話自己選。</p>
+<p class="text-base-content/65">這一輪沒有職缺通過。可以看下面被擋掉的，不同意的話自己選。</p>
 {% endif %}
 
+<div class="mt-10" data-plat="run-blocked">
 <details id="blocked">
   <summary>看被擋掉的（{{ blocked|length }} 則）</summary>
   {% if blocked %}
-  {{ table(blocked) }}
+  {{ matches(blocked) }}
   {% else %}
-  <p class="muted">沒有被擋掉的。</p>
+  <p class="text-base-content/65">沒有被擋掉的。</p>
   {% endif %}
 </details>
-<p class="muted">沒進粗篩的職缺都在<a href="/jobs">職缺清單</a>。</p>
-
-<form method="post" action="/run">
-  <button class="button secondary" type="submit">再跑一輪</button>
-</form>
+</div>
+<p class="text-base-content/65">沒進粗篩的職缺都在<a href="/jobs">職缺清單</a>。</p>
 {% elif state.status == "failed" %}
+<h1>找適合我的職缺</h1>
 <div class="banner error" role="alert">{{ state.error }}</div>
 {% if state.failures %}
 <div class="banner warn">
   <ul>{% for failure in state.failures %}<li>{{ failure }}</li>{% endfor %}</ul>
 </div>
 {% endif %}
+<div class="mt-10" data-plat="run-start" data-pet="default">
 <form method="post" action="/run">
-  <button class="button primary" type="submit">再試一次</button>
+  <button class="btn btn-primary" type="submit">再試一次</button>
 </form>
+</div>
 {% else %}
+<h1>找適合我的職缺</h1>
 <p>按下面的按鈕，程式會依序從公司名單抓職缺、粗篩、請模型打分，再對最適合的幾則各提出一份待你審查的修改。</p>
+<div class="mt-10" data-plat="run-start" data-pet="default">
 <form method="post" action="/run">
-  <button class="button primary" type="submit">找適合我的職缺</button>
+  <button class="btn btn-primary" type="submit">找適合我的職缺</button>
 </form>
+</div>
 {% endif %}
 {% endblock %}

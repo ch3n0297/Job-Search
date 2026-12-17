@@ -4,7 +4,8 @@ from pathlib import Path
 
 import pytest
 
-from jobapply import pipeline
+from jobapply import match, pipeline
+from jobapply.discover import Listing, to_job
 from jobapply.jobs import JobSourceError
 from jobapply.llm import FakeLLM, LLMError, demo_llm
 from jobapply.match import Rating, RatingBatch
@@ -117,6 +118,103 @@ def test_tailors_only_the_five_best_passing_jobs(store: Store) -> None:
     assert {a.status for a in applications} == {"tailored"}
 
 
+def test_jobs_without_content_are_stored_but_never_sent_to_the_model(store: Store) -> None:
+    listed = Listing(
+        company="Acme Robotics",
+        title="Listed Only Engineer",
+        url="https://acme.wd1.myworkdayjobs.com/en-US/careers/job/Irvine/Engineer_R1",
+        locations=["San Francisco, CA"],
+        list_name="simplify-new-grad",
+    )
+    asked: list[str] = []
+
+    def rate(system: str, user: str) -> RatingBatch:
+        asked.extend(re.findall(r"^--- job_id: (.+)$", user, re.MULTILINE))
+        return RatingBatch(ratings=[])
+
+    state, _ = go(
+        store,
+        fetching(make_job("j1")),
+        FakeLLM({RatingBatch: rate}),
+        lister=lambda: ([listed], []),
+    )
+
+    stored = {job.id: job for job in store.list_jobs()}
+    assert to_job(listed).id in stored
+    assert asked == ["j1"]
+    assert state.fetched == 2
+    assert state.candidates == 1
+
+
+SENIOR = "Senior Software Engineer"
+
+
+def experienced_job(job_id: str) -> Job:
+    """職稱沒標資歷，但內文要求五年經驗。"""
+    return make_job(job_id, "Data Analyst", description="Requires 5 years of experience in SQL.")
+
+
+def test_experienced_jobs_are_stored_but_never_shortlisted_or_scored(
+    store: Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    jobs = [make_job("sr", SENIOR), experienced_job("yrs"), make_job("ok", "Software Engineer")]
+    shortlisted: list[list[str]] = []
+    real_shortlist = match.shortlist
+
+    def spy(outline: ResumeOutline, candidates: list[Job]) -> list[Job]:
+        shortlisted.append([job.id for job in candidates])
+        return real_shortlist(outline, candidates)
+
+    monkeypatch.setattr(match, "shortlist", spy)
+    screener = screener_giving({"sr": PASSING[0], "yrs": PASSING[1], "ok": PASSING[2]})
+
+    state, _ = go(store, fetching(*jobs), screener)
+
+    assert shortlisted == [["ok"]]
+    assert {job.id for job in store.list_jobs()} == {"sr", "yrs", "ok"}
+    assert (state.fetched, state.candidates, state.shortlisted) == (3, 1, 1)
+    assert [m.job_id for m in store.list_matches()] == ["ok"]
+    assert {a.job_id for a in store.list_applications()} == {"ok"}
+    assert state.status == "done"
+
+
+def test_experienced_job_saved_earlier_is_not_a_candidate_either(store: Store) -> None:
+    store.upsert_jobs([make_job("old-sr", SENIOR)])
+    asked: list[str] = []
+
+    def rate(system: str, user: str) -> RatingBatch:
+        asked.extend(re.findall(r"^--- job_id: (.+)$", user, re.MULTILINE))
+        return RatingBatch(ratings=[])
+
+    state, _ = go(store, fetching(make_job("ok")), FakeLLM({RatingBatch: rate}))
+
+    assert asked == ["ok"]
+    assert state.candidates == 1
+    assert {job.id for job in store.list_jobs()} == {"old-sr", "ok"}
+
+
+def test_round_with_only_experienced_jobs_fails_with_no_candidates_but_still_stores_them(
+    store: Store,
+) -> None:
+    jobs = [make_job("sr", SENIOR), experienced_job("yrs")]
+    screener = screener_giving({"sr": PASSING[0], "yrs": PASSING[1]})
+
+    state, _ = go(store, fetching(*jobs), screener)
+
+    assert state.status == "failed"
+    assert state.error.startswith(pipeline.NO_CANDIDATES)
+    assert state.candidates == 0
+    assert screener.calls == []
+    assert {job.id for job in store.list_jobs()} == {"sr", "yrs"}
+
+
+def test_run_without_a_lister_reads_no_list(store: Store) -> None:
+    state, _ = go(store, fetching(make_job("j1")), screener_giving({"j1": PASSING[0]}))
+
+    assert state.fetched == 1
+    assert [job.source for job in store.list_jobs()] == ["greenhouse"]
+
+
 def test_blocked_jobs_get_no_proposal(store: Store) -> None:
     jobs = [make_job(f"p{n}") for n in range(3)] + [make_job(f"b{n}") for n in range(4)]
     scores = {job.id: PASSING[n] for n, job in enumerate(jobs[:3])}
@@ -188,7 +286,7 @@ def test_sponsorship_condition_reaches_the_filter(store: Store) -> None:
 
 
 def test_title_keyword_is_never_used(store: Store) -> None:
-    lead = make_job("lead", "AI Enablement Lead")
+    lead = make_job("lead", "AI Enablement Specialist")
     settings = SETTINGS | {"keyword": "engineer"}
 
     state, _ = go(store, fetching(lead), screener_giving({"lead": PASSING[0]}), settings=settings)

@@ -9,6 +9,7 @@ from typing import Any
 
 from jobapply import companies, jobs, match, tailor
 from jobapply.companies import Fetcher
+from jobapply.discover import Lister
 from jobapply.llm import LLM, LLMError
 from jobapply.models import Application, RunState
 from jobapply.store import Store
@@ -38,6 +39,7 @@ def run_once(
     settings: dict[str, Any],
     now: Callable[[], str],
     report: Callable[[RunState], None],
+    lister: Lister | None = None,
 ) -> RunState:
     """一輪的狀態每換一個階段就存進 meta 並呼叫 report；結束時一定是 done 或 failed。"""
     state = RunState(status="running", started_at=now())
@@ -62,7 +64,7 @@ def run_once(
         return fail(NO_COMPANIES)
 
     update(stage=f"正在抓職缺（共 {len(enabled)} 家公司）")
-    found, fetch_failures = companies.fetch_all(store, fetcher, now)
+    found, fetch_failures = companies.fetch_all(store, fetcher, now, lister=lister)
     failures.extend(fetch_failures)
     conditions = {
         "california": settings["california"],
@@ -70,7 +72,10 @@ def run_once(
         "need_sponsorship": settings["sponsorship"],
     }  # 不用職稱關鍵字：它會把相鄰職務濾掉
     store.upsert_jobs(jobs.filter_jobs(found, **conditions))
-    candidates = jobs.filter_jobs(store.list_jobs(), **conditions)
+    with_content = [job for job in store.list_jobs() if job.description]
+    candidates = [
+        job for job in jobs.filter_jobs(with_content, **conditions) if not jobs.is_experienced(job)
+    ]
     update(stage="正在粗篩", fetched=len(found), candidates=len(candidates))
     if not candidates:
         reasons = "；".join(failures)

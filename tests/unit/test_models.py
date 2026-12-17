@@ -123,6 +123,18 @@ def test_job_accepts_equal_and_partial_salary() -> None:
     assert make_job(salary_max=100).salary_max == 100
 
 
+def test_job_reads_old_json_without_discovery_fields() -> None:
+    old = '{"id": "j1", "source": "greenhouse", "company": "Acme", "title": "Engineer"}'
+    job = Job.model_validate_json(old)
+    assert (job.posted_at, job.content_status, job.content_note) == ("", "", "")
+
+
+def test_job_accepts_list_source_and_rejects_unknown_content_status() -> None:
+    assert make_job(source="list", content_status="no_data").content_status == "no_data"
+    with pytest.raises(ValidationError):
+        make_job(content_status="maybe")
+
+
 def test_job_rejects_unknown_source() -> None:
     with pytest.raises(ValidationError):
         make_job(source="linkedin")

@@ -77,7 +77,7 @@ class Company(BaseModel):
 
 class Job(BaseModel):
     id: str
-    source: Literal["greenhouse", "lever", "ashby", "manual"]
+    source: Literal["greenhouse", "lever", "ashby", "manual", "list"]
     company: str
     title: str
     location: str = ""
@@ -89,6 +89,9 @@ class Job(BaseModel):
     salary_text: str = ""
     remote: bool = False
     sponsorship: Literal["yes", "no", "unknown"] = "unknown"
+    posted_at: str = ""  # YYYY-MM-DD，不知道就空字串
+    content_status: Literal["", "ok", "no_data", "blocked", "error"] = ""
+    content_note: str = ""
 
     @model_validator(mode="after")
     def _check_salary_range(self) -> Self:

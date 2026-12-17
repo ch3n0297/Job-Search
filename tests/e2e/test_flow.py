@@ -6,105 +6,28 @@
 
 import io
 import re
-import socket
 import threading
-import time
-from collections.abc import Callable, Iterator
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from collections.abc import Callable
 from pathlib import Path
 
-import pytest
-import uvicorn
-from playwright.sync_api import Browser, Page, expect, sync_playwright
+from playwright.sync_api import Page, expect
 from pypdf import PdfReader
 
-from jobapply import fill, render
-from jobapply.fill import FillReport, Profile
 from jobapply.jobs import JobSourceError
 from jobapply.llm import FakeLLM, demo_llm
-from jobapply.models import Company, Job
-from jobapply.store import Store
-from jobapply.web.app import create_app
+from jobapply.models import Job
 
-FORM = (Path(__file__).resolve().parent.parent / "fixtures" / "apply_form.html").read_bytes()
-
-RESUME = """# Jane Doe
-
-jane@example.com
-
-## Experience
-
-### Acme Corp
-
-- Built a dashboard using React.
-- Maintained internal services with Python.
-- Wrote documentation for new hires.
-"""
-POSTING = "We need an engineer who knows React and Python."
-
-
-def make_job(board: str, title: str) -> Job:
-    return Job(
-        id=f"greenhouse:{board}:{title}",
-        source="greenhouse",
-        company=board.capitalize(),
-        title=title,
-        location="San Francisco, CA",
-        url=f"https://example.com/{board}/{title}",
-        description="We build things.",
-    )
-
-
-def company(board: str) -> Company:
-    return Company(source="greenhouse", board=board, name=board.capitalize())
-
-
-def fake_fetcher(source: str, board: str) -> list[Job]:
-    return [make_job(board, "Backend Engineer"), make_job(board, "Designer")]
-
-
-def fill_headless(url: str, profile: Profile, pdf_path: str | None) -> FillReport:
-    return fill.fill(url, profile, pdf_path, headless=True)
-
-
-class ApplyFormServer:
-    """假申請表：GET 回固定表單，POST 只計數。"""
-
-    def __init__(self) -> None:
-        self.posts = 0
-        outer = self
-
-        class Handler(BaseHTTPRequestHandler):
-            def do_GET(self) -> None:
-                self.send_response(200)
-                self.send_header("Content-Type", "text/html; charset=utf-8")
-                self.send_header("Content-Length", str(len(FORM)))
-                self.end_headers()
-                self.wfile.write(FORM)
-
-            def do_POST(self) -> None:
-                self.rfile.read(int(self.headers.get("Content-Length", 0)))
-                outer.posts += 1
-                body = b"<html><body>received</body></html>"
-                self.send_response(200)
-                self.send_header("Content-Type", "text/html")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-
-            def log_message(self, *args) -> None:
-                pass
-
-        self._httpd = HTTPServer(("127.0.0.1", 0), Handler)
-        self.url = f"http://127.0.0.1:{self._httpd.server_port}/"
-        self._thread = threading.Thread(target=self._httpd.serve_forever, daemon=True)
-
-    def start(self) -> None:
-        self._thread.start()
-
-    def stop(self) -> None:
-        self._httpd.shutdown()
-        self._httpd.server_close()
+from .helpers import (
+    RESUME,
+    ApplyFormServer,
+    company,
+    fake_fetcher,
+    make_job,
+    open_application,
+    paste_job,
+    render_sample_pdf,
+    save_resume,
+)
 
 
 class GatedLLM:
@@ -121,83 +44,6 @@ class GatedLLM:
         return self.inner.complete(system, user, schema)
 
 
-class RunningApp:
-    def __init__(self, server: uvicorn.Server, thread: threading.Thread, sock: socket.socket):
-        self.server = server
-        self.thread = thread
-        self.sock = sock
-        self.url = f"http://127.0.0.1:{sock.getsockname()[1]}"
-
-    def stop(self) -> None:
-        self.server.should_exit = True
-        self.thread.join(timeout=15)
-        self.sock.close()
-
-
-@pytest.fixture
-def start_app(tmp_path: Path) -> Iterator[Callable[..., str]]:
-    """啟動一個本機 Web 服務，回傳它的網址；結束時確實停掉。可用關鍵字覆蓋注入的東西。"""
-    running: list[RunningApp] = []
-    stores: list[Store] = []
-
-    def start(**overrides) -> str:
-        n = len(running)
-        store = Store(tmp_path / f"db{n}.sqlite")
-        stores.append(store)
-        options = {
-            "llm": demo_llm(),
-            "fetcher": fake_fetcher,
-            "pdf_renderer": render.to_pdf,
-            "filler": fill_headless,
-            "seed": [company("acme")],
-        } | overrides
-        app = create_app(store, options.pop("llm"), tmp_path / f"data{n}", **options)
-        sock = socket.socket()
-        sock.bind(("127.0.0.1", 0))
-        sock.listen()
-        server = uvicorn.Server(uvicorn.Config(app, log_level="warning"))
-        thread = threading.Thread(target=server.run, kwargs={"sockets": [sock]}, daemon=True)
-        thread.start()
-        deadline = time.monotonic() + 15
-        while not server.started:
-            assert time.monotonic() < deadline, "Web 服務沒有在 15 秒內啟動"
-            time.sleep(0.02)
-        live = RunningApp(server, thread, sock)
-        running.append(live)
-        return live.url
-
-    yield start
-    for live in running:
-        live.stop()
-    for store in stores:
-        store.close()
-
-
-@pytest.fixture
-def apply_form() -> Iterator[ApplyFormServer]:
-    server = ApplyFormServer()
-    server.start()
-    yield server
-    server.stop()
-
-
-@pytest.fixture(scope="module")
-def browser() -> Iterator[Browser]:
-    with sync_playwright() as pw:
-        chromium = pw.chromium.launch(headless=True)
-        yield chromium
-        chromium.close()
-
-
-@pytest.fixture
-def page(browser: Browser) -> Iterator[Page]:
-    context = browser.new_context()
-    tab = context.new_page()
-    tab.set_default_timeout(60_000)
-    yield tab
-    context.close()
-
-
 # ---- 操作步驟的小工具 ----
 
 
@@ -207,44 +53,8 @@ def done_steps(page: Page) -> list[str]:
     return [text.split(maxsplit=1)[1] for text in texts]
 
 
-def save_resume(page: Page, base: str, markdown: str = RESUME) -> None:
-    page.goto(f"{base}/resume")
-    page.locator("textarea[name=markdown]").fill(markdown)
-    page.get_by_role("button", name="儲存公版履歷").click()
-    expect(page.get_by_text("已儲存公版履歷。")).to_be_visible()
-
-
-def paste_job(page: Page, base: str, company: str = "Acme", title: str = "Engineer") -> None:
-    page.goto(f"{base}/jobs")
-    page.locator("form[action='/jobs/manual']").get_by_label("公司").fill(company)
-    page.get_by_label("職稱", exact=True).fill(title)
-    page.get_by_label("職缺內文").fill(POSTING)
-    page.get_by_role("button", name="存下這則職缺").click()
-    expect(page.get_by_role("cell", name=title, exact=True)).to_be_visible()
-
-
-def open_application(page: Page, base: str) -> str:
-    """存履歷、貼職缺、針對它建申請；回傳申請 id。"""
-    save_resume(page, base)
-    paste_job(page, base)
-    page.get_by_role("button", name="針對這則改履歷").click()
-    expect(page.get_by_text("共 3 條修改")).to_be_visible()
-    return page.url.rsplit("/", 1)[1].split("#")[0]
-
-
 def edit_card(page: Page, edit_id: str):
     return page.locator(f"#edit-{edit_id}")
-
-
-def render_sample_pdf(path: Path) -> Path:
-    """測試自己的 Playwright 佔著這個執行緒的事件迴圈，所以另開執行緒產 PDF。"""
-    result: list[Path] = []
-    worker = threading.Thread(
-        target=lambda: result.append(render.to_pdf(render.to_html(RESUME), path))
-    )
-    worker.start()
-    worker.join()
-    return result[0]
 
 
 def pdf_text(page: Page, base: str, app_id: str) -> str:
@@ -387,6 +197,32 @@ def test_violating_edit_cannot_be_accepted(start_app: Callable[..., str], page: 
     assert "Successfully built a dashboard using React." in text
     assert "Kubernetes" not in text
     assert "99.9" not in text
+
+
+def test_rewrite_card_shows_before_and_after_side_by_side_with_marks(
+    start_app: Callable[..., str], page: Page
+) -> None:
+    base = start_app()
+    open_application(page, base)
+
+    card = edit_card(page, "e1")
+    expect(card.locator(".after .diff-add").first).to_be_visible()
+    expect(card.locator(".before .diff-del").first).to_be_visible()
+    before_text = card.locator(".before").inner_text().strip()
+    assert before_text != card.locator(".after").inner_text().strip()
+
+    page.set_viewport_size({"width": 1100, "height": 900})
+    before = card.locator(".before").bounding_box()
+    after = card.locator(".after").bounding_box()
+    assert before is not None and after is not None
+    assert before["y"] == after["y"]
+    assert before["x"] < after["x"]
+
+    page.set_viewport_size({"width": 700, "height": 900})
+    before = card.locator(".before").bounding_box()
+    after = card.locator(".after").bounding_box()
+    assert before is not None and after is not None
+    assert before["y"] < after["y"]
 
 
 def test_find_jobs_from_companies_lists_failed_companies(
@@ -579,14 +415,23 @@ def test_find_matching_jobs_then_review_the_first_proposal(
 
     # 背景執行中，頁面靠 <meta refresh> 自己重新整理，直到結果出現
     expect(page.get_by_role("heading", name="通過的職缺（2 則）")).to_be_visible()
-    expect(page.locator("main > table.matches tbody tr")).to_have_count(2)
-    expect(page.get_by_role("cell", name="Backend Engineer")).to_be_visible()
-    expect(page.get_by_role("cell", name="Platform Engineer")).to_be_visible()
+    expect(page.locator("#passed .match")).to_have_count(2)
+    expect(page.locator("#passed .match-title", has_text="Backend Engineer")).to_be_visible()
+    expect(page.locator("#passed .match-title", has_text="Platform Engineer")).to_be_visible()
+
+    first = page.locator("#passed .match").first
+    expect(first.locator(".match-detail")).to_be_hidden()
+    first.locator(".match-toggle").click()
+    expect(first.locator(".match-detail")).to_be_visible()
+    expect(first.locator(".match-toggle")).to_have_attribute("aria-expanded", "true")
+    first.locator(".match-toggle").click()
+    expect(first.locator(".match-detail")).to_be_hidden()
+    expect(first.locator(".match-toggle")).to_have_attribute("aria-expanded", "false")
 
     expect(page.get_by_text("看被擋掉的（1 則）")).to_be_visible()
-    expect(page.get_by_role("cell", name="Field Engineer")).to_be_hidden()
+    expect(page.locator("#blocked .match-title", has_text="Field Engineer")).to_be_hidden()
     page.get_by_text("看被擋掉的（1 則）").click()
-    expect(page.get_by_role("cell", name="Field Engineer")).to_be_visible()
+    expect(page.locator("#blocked .match-title", has_text="Field Engineer")).to_be_visible()
     expect(page.locator("#blocked").get_by_role("button", name="針對這則改履歷")).to_have_count(1)
 
     page.get_by_role("link", name="審查修改").first.click()

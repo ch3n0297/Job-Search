@@ -43,6 +43,17 @@ def test_offline_run_walks_all_five_steps(tmp_path: Path) -> None:
     assert "Field Engineer" in transcript
     assert (tmp_path / "02-通過的清單.png").is_file()
     assert (tmp_path / "02-被擋掉的.png").is_file()
+    for name in (
+        "01-匯入履歷",
+        "02-通過的清單",
+        "02-被擋掉的",
+        "03-確認修改",
+        "04-產生PDF",
+        "05-填申請表",
+    ):
+        narrow = tmp_path / f"{name}-700.png"
+        assert narrow.is_file() and narrow.stat().st_size > 0, name
+    assert "橫向超出" not in transcript
 
 
 def test_missing_resume_without_offline_is_a_usage_error(tmp_path: Path) -> None:
